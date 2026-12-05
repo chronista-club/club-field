@@ -3,7 +3,8 @@
 - 状態: 実装済み（2026-11-22、U1 の範囲）。正本と写し（Origin と Slave）の自動同期に作り替えた（2026-11-23）。
   QUIC で下流を待ち受ける中継（`field relay`）を足した（2026-11-23）。
   汎用の同期の層（同期のコア・QUIC の運び方・中継）を club-unison の `unison::sync` へ移し、field はそれを使う形にした（2026-11-23）。
-  crates.io の club-unison 2.4（2.4.1）に追随し、要素の値の正本をバイト列（`bytes::Bytes`）にした（2026-11-24）
+  crates.io の club-unison 2.4（2.4.1）に追随し、要素の値の正本をバイト列（`bytes::Bytes`）にした（2026-11-24）。
+  club-unison 2.5（2.5.0、ECDSA P-384 + 耐量子ハイブリッド鍵交換 X25519MLKEM768）へ更新した（2026-12-05）
 - 仕様: [`docs/spec/01-field.md`](../spec/01-field.md)
 - モデル: [`docs/model/field.qnt`](../model/field.qnt)
 - コード: このレポ（`src/`、`schemas/`、`tests/`）
@@ -111,7 +112,7 @@ cargo run -- set   --owner mako --name studio --connect '[::1]:7882' light 0.8  
 | D24 | 中継が断る頼み | 空の要素名は、上流へ運ぶ前に断る（`bad_request`）。上流が断った理由はそのまま返す。上流に届かなかった頼みは `unreachable` | 無駄に上流まで往復しない。何段重ねても、断る理由は Origin のものが届く。`unreachable` は確定したかどうか分からない（確定していれば feed で届く）ので、`stopped` と分けた。ただし、頼みの途中で中継の上流へのつながりが切れると、D25 で `stopped` が返ることがある（このときも、確定したかは分からない。直後に下流は外される） |
 | D25 | 外れたら、返事を待っている頼みも終わる | `Slave::set`（`sync::Link`）は、上流の返事を待つ間に Slave が上流から外れたら、待つのをやめて `Closed` を返す。待つのは「閉じた」だけの知らせで、変動の知らせとは分ける | unison の `UnisonChannel::close` は返事待ちの request を解かず、request の時間切れ（30 秒）まで待たせる（下の「実装して分かったこと」）。中継が止まったとき、下流の頼みを抱えたタスクを残さない。変動の知らせ（`Version`）で待つと、変動のたびに返事待ちの頼みが全部起きる（下の「実装して分かったこと」） |
 | D26 | `field relay` の待ち受け先 | `--listen` は必須（既定なし）。ポート 0 なら空いているポート。loopback だけ（D11） | 中継は上流と同じマシンで動かすことが多く、`field up` の既定（`[::1]:7880`）とはぶつかる。既定のポート自体が仮（D13）なので、仮のポートをもう 1 つ増やさない |
-| D27 | club-unison の版の決め方 | crates.io の版で指定する（`club-unison = "2.4"`。`Cargo.lock` は 2.4.1） | `unison::sync` が crates.io の 2.4 に入った。前は nightly にだけあったので git の rev（`5ce4df3`）で固定していた。2.4.0 と 2.4.1 はソースが同じ（2.4.1 は README と版番号だけ）なので、`"2.4"` のどちらでも組める |
+| D27 | club-unison の版の決め方 | crates.io の版で指定する（`club-unison = "2.5"`。`Cargo.lock` は 2.5.0） | `unison::sync` が crates.io の 2.4 に入り、2.5 で既定の証明書が ECDSA P-384、QUIC / WebTransport 鍵交換が耐量子ハイブリッド `X25519MLKEM768`（非対応 peer へ自動フォールバック）になった |
 | D28 | field の入口の組み方 | `unison::sync` の既製の入口（`SyncServer` / `serve_sync_channel` / `SyncTarget`、`ConnectedSlave::join`）は使わない。presence の応対と `Join` は field が持ち、`Set` / `Update` / feed / 入った後の写しは unison の部品（`spawn_feed`・`parse_set_request`・`into_set_reply`、`FeedAcceptor`・`ConnectedSlave::attach`）で組む。道の名前（`presence` / `feed`）とスキーマ（`schemas/field.kdl`）は変えない | 既製の入口は「1 つの待ち受け = 配り手 1 つ」で、`Join` に中身が無く、応答は名札の無い状態。field は 1 つの待ち受けに複数の field と中継を置き（D4、D22）、`Join` の名札で入る先を引き、応答に名札を付ける。部品で組めば、下流から見た受け答え（結合テスト 23 件）は 1 つも変わらない（PR #4 の時点。club-unison 2.4 で、部品の `spawn_feed` が書く `Update` の wire は JSON から buffa になった。field の protocol の version は 0.1.0 のまま据え置く。まだ外に出していない） |
 
 D1〜D5 は mako の承認（2026-11-22「ok」）。D6〜D13 は claude の案で、同じ承認のもとで進めた。
