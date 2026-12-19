@@ -1101,3 +1101,69 @@ async fn proto_set_on_presence_keeps_bytes() {
     let _ = client.disconnect().await;
     server.shutdown().await;
 }
+
+// ── 手元の field（`#<name>`、持ち主が空） ─────────────────────
+
+#[tokio::test]
+async fn local_shorthand_join_set_and_relay_over_quic() {
+    let studio = FieldKey::parse("#studio").unwrap();
+    assert_eq!(studio, FieldKey::new("", "studio"));
+    let (host, origin_server) = start().await;
+    let field = host.create(studio.clone(), Place::Local, 3).unwrap();
+    field.set("light", json!(0.8)).await.unwrap();
+
+    // Join: 持ち主が空でも入れる。名札も持ち主は空のまま
+    let mut watcher = join(&origin_server, &studio).await;
+    assert_eq!(
+        (watcher.info().owner.as_str(), watcher.info().name.as_str()),
+        ("", "studio")
+    );
+    assert_eq!(watcher.get("light"), Some(state(1, json!(0.8))));
+
+    // Set: 入っている人の頼みが Origin で確定し、ほかの人にも届く
+    let writer = join(&origin_server, &studio).await;
+    let confirmed = within("頼む", writer.set("light", json!(0.5)))
+        .await
+        .unwrap();
+    assert_eq!(confirmed.rev, 2);
+    until(&mut watcher, "ほかの人に届く", |slave| {
+        slave.get("light") == Some(state(2, json!(0.5)))
+    })
+    .await;
+
+    // Relay: 中継も同じ鍵（`#studio`）で下流を入れ、下流の頼みも Origin で確定する
+    let (relay, relay_server) = start_relay(&origin_server, &studio).await;
+    assert_eq!(relay.key(), &studio);
+    let leaf = join(&relay_server, &studio).await;
+    assert_eq!(leaf.get("light"), Some(state(2, json!(0.5))));
+    let confirmed = within("中継を経て頼む", leaf.set("camera", json!("wide")))
+        .await
+        .unwrap();
+    assert_eq!(
+        field.status().await.unwrap().snapshot.slots.get("camera"),
+        Some(&state(confirmed.rev, json!("wide")))
+    );
+
+    // 持ち主の違う同じ名前（`@mako#studio`）は別物で、入れない
+    assert_eq!(
+        refused_reason(&origin_server, &mako_studio()).await,
+        "no_such_field"
+    );
+
+    drop((writer, leaf, watcher));
+    relay_server.shutdown().await;
+    origin_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn join_with_empty_name_is_refused() {
+    let (host, server) = start().await;
+    host.create(FieldKey::parse("#studio").unwrap(), Place::Local, 1)
+        .unwrap();
+    // 名前が空の field は作れないので、名前が空では入れない
+    assert!(host.create(FieldKey::new("", ""), Place::Local, 1).is_err());
+    for key in [FieldKey::new("", ""), FieldKey::new("mako", "")] {
+        assert_eq!(refused_reason(&server, &key).await, "no_such_field");
+    }
+    server.shutdown().await;
+}
