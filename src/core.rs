@@ -29,10 +29,35 @@ use serde_json::Value;
 use crate::sync::{self, Origin, SlotState, SlotUpdate, Subscription};
 
 /// field を指す鍵。持ち主の中で名前は一意
+///
+/// 正規のアドレスは `@<owner>#<name>`（例: `@mako#studio`）。
+/// 持ち主を省いた `#<name>`（例: `#studio`）は手元の field で、`owner` は空（`""`）。
+/// `@local` のような予約語は無い。文法は [`FieldKey::parse`]。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FieldKey {
     pub owner: String,
     pub name: String,
+}
+
+/// アドレス（`#<name>` / `@<owner>#<name>`）として読めない、または鍵として正しくない
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FieldKeyError {
+    #[error("アドレスが空")]
+    Empty,
+    #[error("アドレスに空白が入っている")]
+    Whitespace,
+    #[error("`#` が無い（`#<name>` か `@<owner>#<name>` の形で）")]
+    MissingHash,
+    #[error("`#` が 2 つ以上ある")]
+    ExtraHash,
+    #[error("名前が空")]
+    EmptyName,
+    #[error("`@` の後の持ち主が空")]
+    EmptyOwner,
+    #[error("持ち主の前に `@` が無い（`@<owner>#<name>` の形で）")]
+    MissingAt,
+    #[error("持ち主か名前に `@` が入っている")]
+    ExtraAt,
 }
 
 impl FieldKey {
@@ -42,11 +67,72 @@ impl FieldKey {
             name: name.into(),
         }
     }
+
+    /// アドレスを読む: `@<owner>#<name>` → `{ owner, name }`、`#<name>` → `{ owner: "", name }`。
+    ///
+    /// 空・空白入り（前後も含む）・`#` が無い / 2 つ以上・名前が空・`@` の後が空・
+    /// 先頭の `@` が無い持ち主・持ち主や名前に余分な `@` は、どれも読まない
+    pub fn parse(text: &str) -> Result<Self, FieldKeyError> {
+        if text.is_empty() {
+            return Err(FieldKeyError::Empty);
+        }
+        if text.chars().any(char::is_whitespace) {
+            return Err(FieldKeyError::Whitespace);
+        }
+        let (owner, name) = text.split_once('#').ok_or(FieldKeyError::MissingHash)?;
+        let owner = match owner.strip_prefix('@') {
+            Some("") => return Err(FieldKeyError::EmptyOwner),
+            Some(owner) => owner,
+            None if owner.is_empty() => owner,
+            None => return Err(FieldKeyError::MissingAt),
+        };
+        let key = Self::new(owner, name);
+        key.check()?;
+        Ok(key)
+    }
+
+    /// 鍵として正しいか: 名前が空でなく、持ち主にも名前にも `#` / `@` / 空白が無い。
+    /// 持ち主が空なのは、手元の field（`#<name>`）として正しい。
+    /// 正しい鍵は、[`FieldKey::canonical`] を [`FieldKey::parse`] で読むと元に戻る
+    pub fn check(&self) -> Result<(), FieldKeyError> {
+        for part in [&self.owner, &self.name] {
+            if part.chars().any(char::is_whitespace) {
+                return Err(FieldKeyError::Whitespace);
+            }
+            if part.contains('#') {
+                return Err(FieldKeyError::ExtraHash);
+            }
+            if part.contains('@') {
+                return Err(FieldKeyError::ExtraAt);
+            }
+        }
+        if self.name.is_empty() {
+            return Err(FieldKeyError::EmptyName);
+        }
+        Ok(())
+    }
+
+    /// 正規のアドレス: 持ち主が空なら `#<name>`、それ以外は `@<owner>#<name>`
+    pub fn canonical(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl std::str::FromStr for FieldKey {
+    type Err = FieldKeyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
 }
 
 impl std::fmt::Display for FieldKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.owner, self.name)
+        if self.owner.is_empty() {
+            write!(f, "#{}", self.name)
+        } else {
+            write!(f, "@{}#{}", self.owner, self.name)
+        }
     }
 }
 
@@ -127,6 +213,8 @@ pub enum FieldError {
     EmptySlotName,
     #[error("代は前より大きくなければならない（前 {previous}、今回 {given}）")]
     LifeNotNewer { previous: u64, given: u64 },
+    #[error("field の鍵が正しくない（{key}）: {error}")]
+    InvalidKey { key: FieldKey, error: FieldKeyError },
 }
 
 /// JSON の値を、要素の値（バイト列）にする。詰めた JSON で、`unison::sync` の `set(Value)` と同じ形
@@ -145,15 +233,28 @@ pub struct Field {
 }
 
 impl Field {
-    /// 持つ: field を作る。作った時点で動いている。要素はまだ空
-    pub fn new(key: FieldKey, place: Place, life: u64) -> Self {
-        Self {
+    /// 持つ: field を作る。作った時点で動いている。要素はまだ空。
+    /// 鍵が正しくない（名前が空など。[`FieldKey::check`]）なら作らない
+    pub fn try_new(key: FieldKey, place: Place, life: u64) -> Result<Self, FieldError> {
+        if let Err(error) = key.check() {
+            return Err(FieldError::InvalidKey { key, error });
+        }
+        Ok(Self {
             key,
             place,
             origin: Origin::new(life),
             running: true,
             visitors: BTreeSet::new(),
-        }
+        })
+    }
+
+    /// 持つ: [`Field::try_new`] と同じ。鍵が正しいと分かっているとき用
+    ///
+    /// # Panics
+    ///
+    /// 鍵が正しくない（名前が空など）とき。外から来た鍵は [`Field::try_new`] で作る
+    pub fn new(key: FieldKey, place: Place, life: u64) -> Self {
+        Self::try_new(key, place, life).unwrap_or_else(|error| panic!("{error}"))
     }
 
     pub fn key(&self) -> &FieldKey {
@@ -308,6 +409,103 @@ mod tests {
 
     const V1: VisitorId = VisitorId(1);
     const V2: VisitorId = VisitorId(2);
+
+    // ── アドレス（`#<name>` / `@<owner>#<name>`） ────────────────
+
+    #[test]
+    fn parse_owned_address() {
+        let key = FieldKey::parse("@anycreative#anycreative-hq").unwrap();
+        assert_eq!(key, FieldKey::new("anycreative", "anycreative-hq"));
+        assert_eq!(key.canonical(), "@anycreative#anycreative-hq");
+        assert_eq!(
+            "@mako#studio".parse::<FieldKey>(),
+            Ok(FieldKey::new("mako", "studio"))
+        );
+    }
+
+    #[test]
+    fn parse_local_shorthand() {
+        let key = FieldKey::parse("#studio").unwrap();
+        assert_eq!(key, FieldKey::new("", "studio"));
+        assert_eq!(key.canonical(), "#studio");
+        assert_eq!(key.to_string(), "#studio");
+    }
+
+    #[test]
+    fn parse_rejects_malformed_addresses() {
+        use FieldKeyError::*;
+        let cases = [
+            ("", Empty),
+            ("studio", MissingHash),
+            ("@local", MissingHash),
+            ("@mako", MissingHash),
+            ("@a#b#c", ExtraHash),
+            ("##studio", ExtraHash),
+            ("#", EmptyName),
+            ("@mako#", EmptyName),
+            ("@#foo", EmptyOwner),
+            ("@#", EmptyOwner),
+            ("mako#studio", MissingAt),
+            ("anycreative#studio", MissingAt),
+            (" #studio", Whitespace),
+            ("#studio ", Whitespace),
+            ("  #studio \n", Whitespace),
+            ("@any creative#hq", Whitespace),
+            ("@anycreative#hq room", Whitespace),
+            ("#stu\tdio", Whitespace),
+            ("@@mako#studio", ExtraAt),
+            ("@@anycreative#hq", ExtraAt),
+            ("@ma@ko#studio", ExtraAt),
+            ("@mako#st@udio", ExtraAt),
+            ("#st@udio", ExtraAt),
+            ("#@studio", ExtraAt),
+        ];
+        for (text, error) in cases {
+            assert_eq!(FieldKey::parse(text), Err(error), "{text:?}");
+            assert_eq!(text.parse::<FieldKey>(), Err(error), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_parses_back() {
+        for key in [
+            FieldKey::new("", "studio"),
+            FieldKey::new("mako", "studio"),
+            FieldKey::new("anycreative", "anycreative-hq"),
+            FieldKey::new("waki", "ライブ"),
+        ] {
+            assert_eq!(key.check(), Ok(()));
+            assert_eq!(FieldKey::parse(&key.canonical()), Ok(key.clone()));
+        }
+    }
+
+    #[test]
+    fn check_rejects_keys_that_cannot_be_addressed() {
+        use FieldKeyError::*;
+        assert_eq!(FieldKey::new("mako", "").check(), Err(EmptyName));
+        assert_eq!(FieldKey::new("", "").check(), Err(EmptyName));
+        assert_eq!(FieldKey::new("@mako", "studio").check(), Err(ExtraAt));
+        assert_eq!(FieldKey::new("mako", "a#b").check(), Err(ExtraHash));
+        assert_eq!(FieldKey::new("ma ko", "studio").check(), Err(Whitespace));
+    }
+
+    #[test]
+    fn field_needs_a_name() {
+        let key = FieldKey::new("mako", "");
+        assert!(matches!(
+            Field::try_new(key.clone(), Place::Local, 1),
+            Err(FieldError::InvalidKey { key: k, error: FieldKeyError::EmptyName }) if k == key
+        ));
+        // 持ち主が空なのは手元の field（`#studio`）として作れる
+        let local = Field::try_new(FieldKey::new("", "studio"), Place::Local, 1).unwrap();
+        assert_eq!(local.key().canonical(), "#studio");
+    }
+
+    #[test]
+    #[should_panic(expected = "名前が空")]
+    fn field_new_panics_without_a_name() {
+        Field::new(FieldKey::new("mako", ""), Place::Local, 1);
+    }
 
     #[test]
     fn set_advances_with_nobody() {

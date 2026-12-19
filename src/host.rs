@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::client::FieldSlave;
-use crate::core::{Field, FieldKey, Place};
+use crate::core::{Field, FieldError, FieldKey, FieldKeyError, Place};
 use crate::relay::RelayHandle;
 use crate::runtime::{FieldHandle, spawn_field};
 
@@ -18,6 +18,8 @@ use crate::runtime::{FieldHandle, spawn_field};
 pub enum HostError {
     #[error("同じ持ち主の、同じ名前の field がすでにある: {0}")]
     AlreadyExists(FieldKey),
+    #[error("field の鍵が正しくない（{key}）: {error}")]
+    InvalidKey { key: FieldKey, error: FieldKeyError },
 }
 
 /// 入れ物に置いてあるもの 1 つ。field そのもの（正本）か、中継（上流の field の写し）か
@@ -37,13 +39,21 @@ impl Host {
         Self::default()
     }
 
-    /// 持つ: field を作って動かし始める
+    /// 持つ: field を作って動かし始める。鍵が正しくない（名前が空など）なら作らない。
+    /// 持ち主が空の鍵は、手元の field（`#<name>`）として作れる
     pub fn create(&self, key: FieldKey, place: Place, life: u64) -> Result<FieldHandle, HostError> {
+        let field = match Field::try_new(key.clone(), place, life) {
+            Ok(field) => field,
+            Err(FieldError::InvalidKey { key, error }) => {
+                return Err(HostError::InvalidKey { key, error });
+            }
+            Err(other) => unreachable!("作るときに出ない誤り: {other}"),
+        };
         let mut entries = self.lock();
         if entries.contains_key(&key) {
             return Err(HostError::AlreadyExists(key));
         }
-        let handle = spawn_field(Field::new(key.clone(), place, life));
+        let handle = spawn_field(field);
         entries.insert(key, Hosted::Field(handle.clone()));
         Ok(handle)
     }
@@ -163,6 +173,47 @@ mod tests {
             host.create(mako_studio(), Place::Cloud, 1).err(),
             Some(HostError::AlreadyExists(mako_studio()))
         );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_key() {
+        let host = Host::new();
+        assert_eq!(
+            host.create(FieldKey::new("mako", ""), Place::Local, 1)
+                .err(),
+            Some(HostError::InvalidKey {
+                key: FieldKey::new("mako", ""),
+                error: FieldKeyError::EmptyName
+            })
+        );
+        assert_eq!(
+            host.create(FieldKey::new("", ""), Place::Local, 1).err(),
+            Some(HostError::InvalidKey {
+                key: FieldKey::new("", ""),
+                error: FieldKeyError::EmptyName
+            })
+        );
+        assert!(matches!(
+            host.create(FieldKey::new("@mako", "studio"), Place::Local, 1),
+            Err(HostError::InvalidKey {
+                error: FieldKeyError::ExtraAt,
+                ..
+            })
+        ));
+        // 作られなかったものは置かれない
+        assert!(host.fields_of("mako").is_empty());
+        assert!(host.fields_of("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_local_shorthand() {
+        let host = Host::new();
+        let studio = FieldKey::parse("#studio").unwrap();
+        host.create(studio.clone(), Place::Local, 1).unwrap();
+        assert_eq!(host.fields_of(""), [FieldKey::new("", "studio")]);
+        assert!(host.get(&studio).is_some());
+        // 持ち主の違う同じ名前とは別物
+        assert!(host.get(&mako_studio()).is_none());
     }
 
     #[tokio::test]

@@ -28,24 +28,37 @@ Slave から頼むと、Origin が確定して全員に届ける。
 ## 動かす
 
 ```bash
-cargo run -- up    --owner mako --name studio --set light=0.5   # 自分の field を持つ
-cargo run -- watch --owner mako --name studio                   # 別の端末で。入って、手元の写しの変動を見る
-cargo run -- set   --owner mako --name studio light 0.8         # 別の端末で。入って、置き換えを頼む
+cargo run -- up                              # 手元の field `#studio` を [::1]:7879 で持つ（引数なしで動く）
+cargo run -- watch                           # 別の端末で。入って、手元の写しの変動を見る
+cargo run -- set   light 0.8                 # 別の端末で。入って、置き換えを頼む
 ```
 
-`field up` の端末に `<要素> <値>`（例: `camera wide`）を打つと、持ち主として直接置き換えられる。
+field は `--field <TARGET>` で指す。`<TARGET>` は `#<name>`（手元の field）か `@<owner>#<name>`（例: `@mako#studio`）。
+省くと `#studio`。旧い `--field '#studio'` も使える。
+
+```bash
+cargo run -- up    --field '#studio' --set light=0.5                     # 初めに要素を置く
+cargo run -- up    --field '#studio' --field '@anycreative#anycreative-hq' # 1 つのプロセスで複数の field
+cargo run -- watch --field '@anycreative#anycreative-hq'
+```
+
+`field up` の端末に `<要素> <値>`（例: `camera wide`）を打つと、持ち主として直接置き換えられる
+（field が複数なら `<TARGET> <要素> <値>`、`--set` は `"<TARGET> <要素>=<値>"`）。
 値は JSON として読み、読めなければ文字列として扱う。
+
+既定の待ち受け（`field up`）とつなぐ先（`watch` / `set` / `relay`）は `[::1]:7879`（Ladyland の既定と同じ）。
+launchd などで常駐させてよい: 標準入力が閉じても終わらず、SIGTERM（か Ctrl-C）で field を止めてから終わる。
 
 中継（`Origin ──QUIC──▶ Relay ──QUIC──▶ Slave`）:
 
 ```bash
-cargo run -- relay --owner mako --name studio --listen '[::1]:7881'                   # field に入り、下流を待ち受ける
-cargo run -- watch --owner mako --name studio --connect '[::1]:7881'                  # 中継を通して入る
-cargo run -- set   --owner mako --name studio --connect '[::1]:7881' light 0.8        # 中継を経て field で確定する
+cargo run -- relay --field '#studio' --listen '[::1]:7881'                   # field に入り、下流を待ち受ける
+cargo run -- watch --field '#studio' --connect '[::1]:7881'                  # 中継を通して入る
+cargo run -- set   --field '#studio' --connect '[::1]:7881' light 0.8        # 中継を経て field で確定する
 ```
 
 中継の先に、さらに中継を重ねられる（`--connect` に中継の待ち受け先）。
-中継は、上流が止まると下流を外して終わる。Ctrl-C なら上流から出ていき、下流を外して終わる。
+中継は、上流が止まると下流を外して終わる。Ctrl-C か SIGTERM なら上流から出ていき、下流を外して終わる。
 
 ## 確かめる
 
@@ -69,7 +82,8 @@ docs/model/check.sh     # モデルの検査（Quint。bun が要る。3 分ほ�
 | 同期（汎用） | [club-unison](https://github.com/chronista-club/club-unison) の `unison::sync` | Origin ↔ Slave の同期、QUIC の運び方、中継。field を知らない。field からは `field::sync` の名で見える |
 | field | `src/core.rs` ほか | 名札（持ち主・名前・場所）、入る・出ていく・止まる、中継に名札を付ける（`src/relay.rs`）、QUIC の入口 |
 
-`unison::sync` は crates.io の `club-unison` 2.4 から入っている（`Cargo.toml` は `club-unison = "2.4"`）。
+`unison::sync` は crates.io の `club-unison` 2.4 から入っている。いまは 2.5（`Cargo.toml` は `club-unison = "2.5"`、
+既定の証明書が ECDSA P-384、鍵交換が耐量子ハイブリッドの X25519MLKEM768）。
 要素の値の正本はバイト列（`bytes::Bytes`）だが、入る人の道（presence）が JSON なので、field の値はいまは
 `set` が作る形（詰めた JSON）に限る（設計の D18）。
 
