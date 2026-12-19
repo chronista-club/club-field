@@ -34,7 +34,7 @@ cargo run -- set   light 0.8                 # 別の端末で。入って、置
 ```
 
 field は `--field <TARGET>` で指す。`<TARGET>` は `#<name>`（手元の field）か `@<owner>#<name>`（例: `@mako#studio`）。
-省くと `#studio`。旧い `--field '#studio'` も使える。
+省くと `#studio`。旧い `--owner <owner> --name <name>` も使える（`--name` だけなら持ち主は空）。
 
 ```bash
 cargo run -- up    --field '#studio' --set light=0.5                     # 初めに要素を置く
@@ -43,7 +43,7 @@ cargo run -- watch --field '@anycreative#anycreative-hq'
 ```
 
 `field up` の端末に `<要素> <値>`（例: `camera wide`）を打つと、持ち主として直接置き換えられる
-（field が複数なら `<TARGET> <要素> <値>`、`--set` は `"<TARGET> <要素>=<値>"`）。
+（field が複数なら `<TARGET> <要素> <値>`、`--set` は `"<TARGET> <要素>=<値>"`。1 つのときも頭に `<TARGET>` を付けてよい）。
 値は JSON として読み、読めなければ文字列として扱う。
 
 既定の待ち受け（`field up`）とつなぐ先（`watch` / `set` / `relay`）は `[::1]:7879`（Ladyland の既定と同じ）。

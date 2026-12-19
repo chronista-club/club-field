@@ -282,17 +282,12 @@ async fn print_changes(mut changes: Subscription, label: Option<String>) {
     }
 }
 
-/// `--set` の 1 つ: field が 1 つなら `<要素>=<値>`、複数なら `<TARGET> <要素>=<値>`。
+/// `--set` の 1 つ: `<要素>=<値>`。field が複数なら頭に `<TARGET>` が要る（`"<TARGET> <要素>=<値>"`）。
 /// 返すのは、何番めの field か・要素・値
 fn parse_initial(pair: &str, keys: &[FieldKey]) -> anyhow::Result<(usize, String, Value)> {
-    let (index, assignment) = if keys.len() == 1 {
-        (0, pair)
-    } else {
-        let (target, assignment) = pair.split_once(char::is_whitespace).with_context(|| {
-            format!("field が複数のとき、--set は \"<TARGET> <要素>=<値>\" の形で: {pair}")
-        })?;
-        (find_target(target, keys)?, assignment.trim_start())
-    };
+    let (index, assignment) = split_target(pair, keys).with_context(|| {
+        format!("--set は <要素>=<値>（field が複数なら \"<TARGET> <要素>=<値>\"）の形で: {pair}")
+    })?;
     let (slot, value) = assignment
         .split_once('=')
         .filter(|(slot, _)| !slot.is_empty())
@@ -300,31 +295,42 @@ fn parse_initial(pair: &str, keys: &[FieldKey]) -> anyhow::Result<(usize, String
     Ok((index, slot.to_string(), parse_value(value)))
 }
 
-/// 動かしている field のうち、アドレスが指すものの番号
-fn find_target(target: &str, keys: &[FieldKey]) -> anyhow::Result<usize> {
-    let key = FieldKey::parse(target).with_context(|| {
-        format!("{target} は field のアドレス（#<name> / @<owner>#<name>）ではない")
-    })?;
-    keys.iter()
-        .position(|known| *known == key)
-        .with_context(|| format!("{key} は動かしていない"))
+/// 頭の `<TARGET>`（空白で区切る。アドレスに空白は入らない）を外し、何番めの field かと残りを返す。
+///
+/// - 頭の語がアドレスとして読めれば `<TARGET>`。動かしていない field なら断る（field が 1 つでも）。
+///   1 つのときに付けた `<TARGET>` を、要素の名前と取り違えないため
+/// - 読めなければ `<TARGET>` は無い。field が 1 つならその field、複数なら断る
+fn split_target<'a>(text: &'a str, keys: &[FieldKey]) -> anyhow::Result<(usize, &'a str)> {
+    let head = text.split_once(char::is_whitespace);
+    if let Some((target, rest)) = head
+        && let Ok(key) = FieldKey::parse(target)
+    {
+        let index = keys
+            .iter()
+            .position(|known| *known == key)
+            .with_context(|| format!("{key} は動かしていない"))?;
+        return Ok((index, rest.trim_start()));
+    }
+    match (keys.len(), head) {
+        (1, _) => Ok((0, text)),
+        (_, Some((target, _))) => {
+            bail!("{target} は field のアドレス（#<name> / @<owner>#<name>）ではない")
+        }
+        (_, None) => {
+            bail!("field が複数のときは、頭に <TARGET>（#<name> / @<owner>#<name>）が要る")
+        }
+    }
 }
 
-/// 標準入力の 1 行: field が 1 つなら `<要素> <値>`、複数なら `<TARGET> <要素> <値>`。
+/// 標準入力の 1 行: `<要素> <値>`。field が複数なら頭に `<TARGET>` が要る（`<TARGET> <要素> <値>`）。
 /// 空行は `None`
 fn parse_line(line: &str, keys: &[FieldKey]) -> anyhow::Result<Option<(usize, String, Value)>> {
     let line = line.trim();
     if line.is_empty() {
         return Ok(None);
     }
-    let (index, rest) = if keys.len() == 1 {
-        (0, line)
-    } else {
-        let (target, rest) = line.split_once(char::is_whitespace).with_context(
-            || "field が複数のとき、`<TARGET> <要素> <値>` の形で入力する（例: #studio light 0.8）",
-        )?;
-        (find_target(target, keys)?, rest.trim_start())
-    };
+    let (index, rest) = split_target(line, keys)
+        .context("`<要素> <値>`（field が複数なら `<TARGET> <要素> <値>`）の形で入力する（例: #studio light 0.8）")?;
     let (slot, value) = rest
         .split_once(char::is_whitespace)
         .context("`<要素> <値>` の形で入力する（例: light 0.8）")?;
@@ -660,6 +666,12 @@ mod tests {
         );
         assert!(parse_initial("=0.8", &keys).is_err());
         assert!(parse_initial("light", &keys).is_err());
+        // 1 つのときも `<TARGET>` を付けてよい。要素の名前と取り違えない
+        assert_eq!(
+            parse_initial("#studio light=0.8", &keys).unwrap(),
+            (0, "light".into(), serde_json::json!(0.8))
+        );
+        assert!(parse_initial("@mako#live camera=wide", &keys).is_err());
     }
 
     #[test]
@@ -682,6 +694,17 @@ mod tests {
         );
         assert_eq!(parse_line("   ", &one).unwrap(), None);
         assert!(parse_line("light", &one).is_err());
+        // 1 つのときも `<TARGET>` を付けてよい。動かしていない field なら断る
+        assert_eq!(
+            parse_line("#studio light 0.8", &one).unwrap(),
+            Some((0, "light".into(), serde_json::json!(0.8)))
+        );
+        assert!(parse_line("@waki#studio light 0.8", &one).is_err());
+        // アドレスとして読めない頭の語は、要素の名前（前と同じ）
+        assert_eq!(
+            parse_line("mood calm night", &one).unwrap(),
+            Some((0, "mood".into(), serde_json::json!("calm night")))
+        );
 
         let many = [key("#studio"), key("@mako#live")];
         assert_eq!(
@@ -691,5 +714,6 @@ mod tests {
         assert!(parse_line("light 0.8", &many).is_err());
         assert!(parse_line("#studio light", &many).is_err());
         assert!(parse_line("@waki#studio light 1", &many).is_err());
+        assert!(parse_line("studio light 1", &many).is_err());
     }
 }
