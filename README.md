@@ -22,6 +22,7 @@ Slave から頼むと、Origin が確定して全員に届ける。
 | 写しを、さらに下流の写しへ中継する（同じプロセスの中） | どの中継に入るかの案内、つなぎ替え |
 | QUIC で下流を待ち受ける中継（`field relay`。何段でも） | |
 | 止まる / 立ち上がり直す | |
+| 常駐させる・様子を見る・止める・片付ける（`field up -d` / `ps` / `down` / `remove`。macOS） | ほかの OS の常駐 |
 
 待ち受けは自分のマシンの中（loopback）だけ。認可がまだ無いため。
 
@@ -49,6 +50,40 @@ cargo run -- watch --field '@anycreative#anycreative-hq'
 既定の待ち受け（`field up`）とつなぐ先（`watch` / `set` / `relay`）は `[::1]:7879`（Ladyland の既定と同じ）。
 launchd などで常駐させてよい: 標準入力が閉じても終わらず、SIGTERM（か Ctrl-C）で field を止めてから終わる。
 
+### 常駐させる（Compose 風、macOS）
+
+```bash
+cargo run --release -- up -d    # #studio を [::1]:7879 で常駐させ、入れるのを確かめてすぐ返る（up と同じ引数が使える）
+field ps                        # LaunchAgent・pid・退避した実行ファイル・ログ・QUIC で入れるか（止まっていても exit 0）
+field down                      # 止めて LaunchAgent を外す（退避した実行ファイルとログは残る）
+field up -d                     # 次からは退避した実行ファイルで、ビルドなしに起きる
+field remove                    # （rm）止めて、LaunchAgent・退避した実行ファイル・ログを消す
+```
+
+| 何 | どこ |
+|---|---|
+| 退避した実行ファイル | `~/.local/share/club-field/bin/field`（`field` はこれを指す。PATH に入れておくと楽） |
+| LaunchAgent | `~/Library/LaunchAgents/club.chronista.field.plist`（ラベル `club.chronista.field`） |
+| ログ | `~/Library/Logs/club-field.log`（`tail -f` で見る） |
+
+常駐は SIGTERM で止まれば（`down`）起こし直さず、異常に終わったときだけ launchd が起こし直す。
+試すときは `CLUB_FIELD_SERVICE_LABEL`（例 `club.chronista.field.test.1`）と `CLUB_FIELD_SERVICE_HOME`（一時ディレクトリ）で
+本番と分ける（試験用ラベルで本番のポート 7879・本当の `HOME` は断る）。
+
+VP からは Chains で同じことができる（`.vp.kdl`、slot `club-field`）:
+
+| Chain | すること |
+|---|---|
+| `field:up` | 退避した実行ファイルがあれば `up -d`。無ければ `cargo build --release` して `target/release/field up -d` |
+| `field:ps` | `field ps`（退避した実行ファイル → `target/release/field` → `cargo run --release` の順に探す） |
+| `field:down` | `field down`（同上） |
+| `field:remove` | `field remove`（同上）。作業ツリーの変更を常駐に入れ直すときは、これの後に `field:up` |
+
+```bash
+vp chain list               # 4 本が出る
+vp chain run field:up
+```
+
 中継（`Origin ──QUIC──▶ Relay ──QUIC──▶ Slave`）:
 
 ```bash
@@ -63,7 +98,8 @@ cargo run -- set   --field '#studio' --connect '[::1]:7881' light 0.8        # �
 ## 確かめる
 
 ```bash
-cargo test              # プログラムのテスト（結合テストは本物の QUIC を loopback で張る）
+cargo test              # プログラムのテスト（結合テストは本物の QUIC を loopback で張る。macOS では試験用ラベルで本物の launchd にも載せる）
+vp chain check          # VP Chains の定義の検証
 docs/model/check.sh     # モデルの検査（Quint。bun が要る。3 分ほど）
 ```
 
@@ -81,6 +117,7 @@ docs/model/check.sh     # モデルの検査（Quint。bun が要る。3 分ほ�
 |---|---|---|
 | 同期（汎用） | [club-unison](https://github.com/chronista-club/club-unison) の `unison::sync` | Origin ↔ Slave の同期、QUIC の運び方、中継。field を知らない。field からは `field::sync` の名で見える |
 | field | `src/core.rs` ほか | 名札（持ち主・名前・場所）、入る・出ていく・止まる、中継に名札を付ける（`src/relay.rs`）、QUIC の入口 |
+| 常駐 | `src/service.rs`・`src/daemon.rs`・`.vp.kdl`・`scripts/chains/` | 置き場・LaunchAgent・ライフサイクル（`up -d` / `ps` / `down` / `remove`）、VP Chains |
 
 `unison::sync` は crates.io の `club-unison` 2.4 から入っている。いまは 2.5（`Cargo.toml` は `club-unison = "2.5"`、
 既定の証明書が ECDSA P-384、鍵交換が耐量子ハイブリッドの X25519MLKEM768）。

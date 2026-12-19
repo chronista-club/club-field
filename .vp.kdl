@@ -1,0 +1,11 @@
+name "Club Field"
+// R-Peek Chains / `vp chain` の明示定義（vantage-point design 98）。
+// 手元の常駐 field（既定 `#studio` @ `[::1]:7879`）を Compose 風に起こす・見る・止める・片付ける（slot は club-field）
+chain "scripts/chains/field-up.luau"
+chain "scripts/chains/field-ps.luau"
+chain "scripts/chains/field-down.luau"
+chain "scripts/chains/field-remove.luau"
+
+creo {
+    atlas "atl_1ChxrBym7q9VjxrjgEgibR"
+}
