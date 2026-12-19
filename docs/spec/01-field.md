@@ -2,7 +2,9 @@
 
 - 状態: 草案（2026-11-21）。U1 の範囲は実装済み（2026-11-22）。
   正本と写し（Origin と Slave）の自動同期に作り替えた（2026-11-23、設計は [`docs/design/01-field-program.md`](../design/01-field-program.md)）。
-  QUIC の中継（`field relay`）を実装した（2026-11-23）
+  QUIC の中継（`field relay`）を実装した（2026-11-23）。
+  手元の field を常駐させるライフサイクル（`field up -d` / `ps` / `down` / `remove`、macOS）を足した（2026-12-20。
+  U1「手元に持つ」の持ち方の 1 つで、field の振る舞いは変えない。設計の D33〜D37）
 - モデル: [`docs/model/field.qnt`](../model/field.qnt)
 - 経緯と原文: creo `chronista-club` / `mem_1ChEoNp4mDRD85MRbVj698`（U1）、
   `mem_1ChKAmAsyve89yvS2Jhho3`（自動同期の裁定）、`mem_1ChKB8rH9S1zReAmGwrDNV`（中継）、

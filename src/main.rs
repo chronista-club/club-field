@@ -4,6 +4,10 @@
 //! - `field relay` 動いている field（または中継）に入り、中継として下流を待ち受ける
 //! - `field watch` 動いている field に入り、手元の Slave の変動を表示する（確かめ用）
 //! - `field set`   動いている field に入り、要素の置き換えを頼む（確かめ用）
+//! - `field up -d` field を launchd の LaunchAgent で常駐させて、すぐ返る（macOS）
+//! - `field ps`    常駐の様子（LaunchAgent・pid・退避した実行ファイル・ログ・QUIC で入れるか）
+//! - `field down`  常駐を止めて LaunchAgent を外す（退避した実行ファイルとログは残す）
+//! - `field remove`（`rm`）`down` に加えて、退避した実行ファイルとログも消す
 //!
 //! field は `--field <TARGET>` で指す。`<TARGET>` は正規のアドレス
 //! `#<name>`（手元の field。持ち主は空）か `@<owner>#<name>`。省くと `#studio`。
@@ -33,6 +37,8 @@ use field::host::Host;
 use field::protocol::FieldServer;
 use field::runtime::FieldHandle;
 use field::sync::{SlotUpdate, Subscription};
+
+mod daemon;
 
 /// 待ち受け先の既定（Ladyland の既定・lnx-server.toml と揃える）
 const DEFAULT_ADDR: &str = "[::1]:7879";
@@ -64,7 +70,24 @@ enum Command {
         /// field が複数なら `"<TARGET> <要素>=<値>"`
         #[arg(long = "set", value_name = "SLOT=VALUE")]
         initial: Vec<String>,
+        /// launchd の LaunchAgent で常駐させて、入れるのを確かめたらすぐ返る（macOS）。
+        /// 実行ファイルは ~/.local/share/club-field/bin/field に退避して、それを動かす
+        #[arg(short = 'd', long)]
+        detach: bool,
     },
+    /// 常駐（`field up -d`）の様子を表示する。動いていても止まっていても exit 0
+    Ps {
+        #[command(flatten)]
+        target: Target,
+        /// つなぐ先
+        #[arg(long, default_value = DEFAULT_ADDR)]
+        connect: SocketAddr,
+    },
+    /// 常駐を止めて（SIGTERM）、LaunchAgent を外す。退避した実行ファイルとログは残す（次の `up -d` がすぐ起きる）
+    Down,
+    /// `down` に加えて、退避した実行ファイル（~/.local/share/club-field）とログも消す
+    #[command(visible_alias = "rm")]
+    Remove,
     /// 動いている field（または中継）に入り、中継として下流を待ち受ける。Ctrl-C か SIGTERM で止まる
     Relay {
         #[command(flatten)]
@@ -178,6 +201,16 @@ enum PlaceArg {
     Cloud,
 }
 
+impl PlaceArg {
+    /// 引数での綴り（`--place local`）
+    fn as_arg(self) -> &'static str {
+        match self {
+            PlaceArg::Local => "local",
+            PlaceArg::Cloud => "cloud",
+        }
+    }
+}
+
 impl From<PlaceArg> for Place {
     fn from(place: PlaceArg) -> Self {
         match place {
@@ -200,7 +233,18 @@ async fn main() -> anyhow::Result<()> {
             place,
             listen,
             initial,
+            detach: false,
         } => up(target.resolve()?, place.into(), listen, initial).await,
+        Command::Up {
+            target,
+            place,
+            listen,
+            initial,
+            detach: true,
+        } => daemon::up(target.resolve()?, place, listen, initial).await,
+        Command::Ps { target, connect } => daemon::ps(target.resolve()?, connect).await,
+        Command::Down => daemon::down(),
+        Command::Remove => daemon::remove(),
         Command::Relay {
             target,
             connect,
@@ -655,6 +699,53 @@ mod tests {
         };
         assert_eq!(target.resolve().unwrap(), key("@mako#studio"));
         assert_eq!(connect, "[::1]:7879".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn lifecycle_subcommands_parse() {
+        let Command::Up {
+            target,
+            detach,
+            listen,
+            ..
+        } = parse(&["up", "-d"]).unwrap().command
+        else {
+            unreachable!()
+        };
+        assert!(detach);
+        assert_eq!(target.resolve().unwrap(), [key("#studio")]);
+        assert_eq!(listen, "[::1]:7879".parse::<SocketAddr>().unwrap());
+        assert!(matches!(
+            parse(&["up", "--detach", "--field", "@mako#live"])
+                .unwrap()
+                .command,
+            Command::Up { detach: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["up"]).unwrap().command,
+            Command::Up { detach: false, .. }
+        ));
+
+        let Command::Ps { target, connect } = parse(&["ps"]).unwrap().command else {
+            unreachable!()
+        };
+        assert_eq!(target.resolve().unwrap(), key("#studio"));
+        assert_eq!(connect, "[::1]:7879".parse::<SocketAddr>().unwrap());
+        let Command::Ps { target, .. } = parse(&["ps", "--owner", "mako", "--name", "studio"])
+            .unwrap()
+            .command
+        else {
+            unreachable!()
+        };
+        assert_eq!(target.resolve().unwrap(), key("@mako#studio"));
+
+        assert!(matches!(parse(&["down"]).unwrap().command, Command::Down));
+        assert!(matches!(
+            parse(&["remove"]).unwrap().command,
+            Command::Remove
+        ));
+        assert!(matches!(parse(&["rm"]).unwrap().command, Command::Remove));
+        assert!(parse(&["down", "--field", "#studio"]).is_err());
     }
 
     #[test]
