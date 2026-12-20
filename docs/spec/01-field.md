@@ -2,7 +2,9 @@
 
 - 状態: 草案（2026-11-21）。U1 の範囲は実装済み（2026-11-22）。
   正本と写し（Origin と Slave）の自動同期に作り替えた（2026-11-23、設計は [`docs/design/01-field-program.md`](../design/01-field-program.md)）。
-  QUIC の中継（`field relay`）を実装した（2026-11-23）
+  QUIC の中継（`field relay`）を実装した（2026-11-23）。
+  手元の field を常駐させるライフサイクル（`field up -d` / `ps` / `down` / `remove`、macOS）を足した（2026-12-20。
+  U1「手元に持つ」の持ち方の 1 つで、field の振る舞いは変えない。設計の D33〜D37）
 - モデル: [`docs/model/field.qnt`](../model/field.qnt)
 - 経緯と原文: creo `chronista-club` / `mem_1ChEoNp4mDRD85MRbVj698`（U1）、
   `mem_1ChKAmAsyve89yvS2Jhho3`（自動同期の裁定）、`mem_1ChKB8rH9S1zReAmGwrDNV`（中継）、
@@ -59,6 +61,23 @@ field 1 つが持つもの:
 | 代 | 何代めか。立ち上がり直すたびに大きくなる（モデルでは 1 つずつ、実装では起動した時刻） |
 
 field を指す鍵は「持ち主 + 名前」。止まっても、立ち上がり直しても、同じ field。
+
+### アドレス
+
+field は、鍵を 1 つの文字列にしたアドレスで指す。
+
+| 形 | 例 | 鍵 |
+|---|---|---|
+| `@<owner>#<name>` | `@mako#studio`、`@anycreative#anycreative-hq` | 持ち主 `<owner>`、名前 `<name>` |
+| `#<name>` | `#studio` | 持ち主は空（`""`）、名前 `<name>`。手元の field（持ち主を省いた形） |
+
+- `@local` のような予約語は無い。手元の field は、持ち主を省いた `#<name>` で書く
+- 次のものはアドレスではない（読まない）: 空、`#` が無い（`studio`、`@local`）、`#` が 2 つ以上、名前が空（`#`、`@mako#`）、
+  `@` の後の持ち主が空（`@#studio`）、持ち主の前に `@` が無い（`mako#studio`）、空白が入っている（前後も含む）、
+  持ち主や名前に余分な `@` がある（`@@mako#studio`、`@ma@ko#studio`、`@mako#st@udio`、`#st@udio`）
+- 名前が空の field は作れない。持ち主が空なのは、手元の field として作れる
+- アドレスを書き出すときは、持ち主が空なら `#<name>`、それ以外は `@<owner>#<name>`（正規の形）
+- Ladyland の `ClubFieldTarget` と同じ文法（ただし Ladyland は前後の空白を落としてから読む）
 
 以前の field は、一定間隔の時計（tick）で、変化が無くても状態を送り続けていた。
 いまは時計を持たない。要素が置き換えられたときだけ、その要素の変動を知らせる。
