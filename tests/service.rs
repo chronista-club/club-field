@@ -201,33 +201,33 @@ async fn up_detached_ps_down_up_remove() {
 
     let sandbox = Sandbox::new("life");
     let listen = sandbox.addr.to_string();
-    let studio = FieldKey::parse("#studio").unwrap();
+    let hq = FieldKey::parse("#hq").unwrap();
 
     // up -d: 常駐して、入れるのを確かめてから exit 0 で返る
     let out = sandbox
         .field(&["up", "-d", "--listen", &listen, "--set", "light=0.8"])
         .await;
     assert!(out.status.success(), "{}", text(&out));
-    assert!(stdout(&out).contains("常駐した: #studio"), "{}", text(&out));
+    assert!(stdout(&out).contains("常駐した: #hq"), "{}", text(&out));
     assert!(sandbox.bin().is_file());
     assert!(sandbox.plist().is_file());
     assert!(sandbox.is_loaded());
 
     // 常駐した field に QUIC で入れて、頼みも通る
-    let slave = FieldSlave::join(sandbox.addr, &studio)
+    let slave = FieldSlave::join(sandbox.addr, &hq)
         .await
-        .expect("常駐した #studio に入れない");
+        .expect("常駐した #hq に入れない");
     assert_eq!(slave.get("light").map(|s| s.value()), Some(json!(0.8)));
     let confirmed = slave.set("camera", json!("wide")).await.unwrap();
     assert_eq!(confirmed.value(), json!("wide"));
     slave.leave().await;
 
-    // ps: running
+    // ps: running（`--field` なしでも、一覧を聞いて #hq を表示する）
     let out = sandbox.field(&["ps", "--connect", &listen]).await;
     assert!(out.status.success(), "{}", text(&out));
     let ps = stdout(&out);
     assert!(ps.contains("launchd: running"), "{}", text(&out));
-    assert!(ps.contains("field: running — #studio"), "{}", text(&out));
+    assert!(ps.contains("field: running — #hq"), "{}", text(&out));
     assert!(ps.contains("要素 2 個"), "{}", text(&out));
 
     // down: 止まり、plist は外れ、実行ファイルとログは残る
@@ -238,11 +238,8 @@ async fn up_detached_ps_down_up_remove() {
     assert!(!sandbox.plist().exists());
     assert!(sandbox.bin().is_file());
     assert!(sandbox.log().is_file());
-    let joined = tokio::time::timeout(
-        Duration::from_secs(3),
-        FieldSlave::join(sandbox.addr, &studio),
-    )
-    .await;
+    let joined =
+        tokio::time::timeout(Duration::from_secs(3), FieldSlave::join(sandbox.addr, &hq)).await;
     assert!(!matches!(joined, Ok(Ok(_))), "down の後も入れてしまう");
 
     // ps: stopped でも exit 0

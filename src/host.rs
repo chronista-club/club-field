@@ -97,6 +97,14 @@ impl Host {
         keys
     }
 
+    /// 置いてあるもの（field と中継）全部の鍵（持ち主 → 名前の順。手元の field が先頭）。
+    /// presence の `List` が返す一覧
+    pub fn all_fields(&self) -> Vec<FieldKey> {
+        let mut keys: Vec<FieldKey> = self.lock().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<FieldKey, Hosted>> {
         self.entries.lock().expect("入れ物の lock が壊れている")
     }
@@ -247,6 +255,28 @@ mod tests {
         // get は field（正本）だけを引く
         assert!(host.get(&mako_studio()).is_none());
         assert_eq!(host.fields_of("mako"), [mako_live(), mako_studio()]);
+    }
+
+    #[tokio::test]
+    async fn all_fields_lists_fields_and_relays_in_key_order() {
+        let host = Host::new();
+        assert!(host.all_fields().is_empty());
+        host.create(waki_studio(), Place::Cloud, 1).unwrap();
+        host.create(FieldKey::parse("#hq").unwrap(), Place::Local, 1)
+            .unwrap();
+        let origin = Origin::new(1);
+        host.add_relay(relay_of(&origin, &mako_studio())).unwrap();
+        host.create(mako_live(), Place::Cloud, 1).unwrap();
+        // 持ち主 → 名前の順。手元の field（持ち主が空）が先頭
+        assert_eq!(
+            host.all_fields(),
+            [
+                FieldKey::new("", "hq"),
+                mako_live(),
+                mako_studio(),
+                waki_studio()
+            ]
+        );
     }
 
     #[tokio::test]

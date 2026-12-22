@@ -5,8 +5,11 @@
   QUIC の中継（`field relay`）を実装した（2026-11-23）。
   手元の field を常駐させるライフサイクル（`field up -d` / `ps` / `down` / `remove`、macOS）を足した（2026-12-20。
   U1「手元に持つ」の持ち方の 1 つで、field の振る舞いは変えない。設計の D33〜D37）
+  入口が置いている field の一覧（presence の `List`）と、手元で開く field を `#hq` にする決め事を足した
+  （2026-12-22。下の「手元で開く field と、入る先の決め方」、設計の D38〜D40）
 - モデル: [`docs/model/field.qnt`](../model/field.qnt)
 - 経緯と原文: creo `chronista-club` / `mem_1ChEoNp4mDRD85MRbVj698`（U1）、
+  `mem_1CiGQ2N7oEWaxU7eZrnL54`（手元で開く field の正本と `List`）、
   `mem_1ChKAmAsyve89yvS2Jhho3`（自動同期の裁定）、`mem_1ChKB8rH9S1zReAmGwrDNV`（中継）、
   `mem_1ChKBGUTTYqHx972TKtW9G`（GO と層分け）
 
@@ -79,6 +82,25 @@ field は、鍵を 1 つの文字列にしたアドレスで指す。
 - アドレスを書き出すときは、持ち主が空なら `#<name>`、それ以外は `@<owner>#<name>`（正規の形）
 - Ladyland の `ClubFieldTarget` と同じ文法（ただし Ladyland は前後の空白を落としてから読む）
 
+### 手元で開く field と、入る先の決め方
+
+mako の裁定（2026-12-22、`mem_1CiGQ2N7oEWaxU7eZrnL54`）:「#studio <- #hqにしたい場合って、どこでやるべき？」
+「hubと似てるんだよなぁ、、、」「しっくりくる」「#hq 切り替えまで」。
+
+| 何 | 正本 | 内容 |
+|---|---|---|
+| 手元でどの field を開くか | club-field の `field up` だけ | 引数なしの `field up` / `field up -d`（VP Chain `field:up`）は `#hq` を開く |
+| 公開・招待・ロビー | Chronista Hub だけ | この spec の対象外 |
+| 入る先 | 入口の一覧（presence の `List`） | 入る側（Lnx / Ladyland / DarkNight、`field watch` / `set` / `relay` / `ps`）は field の名前を持たない。`Join` の前に `List` を聞いて決める |
+
+- `List` は、その入口が置いているもの（field と中継）全部の鍵を、持ち主 → 名前の順で返す（手元の field が先頭）。
+  応答の形は `{"fields": [{"owner": "", "name": "hq"}]}`
+- `List` は入ることではない。入る前でも入った後でも答え、入っていることを変えない。
+  同じ presence のまま `List` → `Join` → `Set` と続けてもよく、`List` だけ聞いて閉じてもよい
+- `field watch` / `set` / `relay` は、`--field` を省くと一覧から選ぶ: 1 つならそれに入る。
+  無ければ「動いている field が無い」、複数なら一覧を添えて「`--field <TARGET>` で選んでください」と断る
+- `field ps` は、`--field` を省くと一覧の field を全部表示する。聞けない・返事が無い・無いときも `stopped` と出して exit 0
+
 以前の field は、一定間隔の時計（tick）で、変化が無くても状態を送り続けていた。
 いまは時計を持たない。要素が置き換えられたときだけ、その要素の変動を知らせる。
 
@@ -102,6 +124,7 @@ field はその上に、名札と、入る・出ていく・止まるを載せ�
 | 操作 | 向き | 内容 |
 |---|---|---|
 | 持つ | ユーザ → 手元 or クラウドの置き場 | field を作る。持ち主・名前・場所が決まる。要素はまだ空 |
+| 一覧を聞く | 外 → 入口 | 入口が置いている field（と中継）の鍵を受け取る。入ることではなく、何も変えない |
 | 入る | 外 → field（または中継の Slave） | その時点の状態を手元の Slave に写し、以後の変動を受け始める |
 | 出ていく | 外 → field | 以後の変動を受け取らなくなる。その人を通して入っていた下流も外れる。field は動き続ける |
 | 置き換える | 持ち主 → field | 要素の値を置き換えて確定する。その要素の rev が 1 つ進み、入っている全員へ変動を知らせる |
@@ -300,7 +323,7 @@ bunx @informalsystems/quint@0.33.1 run  docs/model/field.qnt --main=streamLatest
 
 何を置くか（要素の種類と中身の形）、クライアントと描画、Ladyland との接続、音、カメラ、
 認可（誰が置き換えを頼めるか）、住所（`/@handle`）、クラウドの置き場、記録、
-どの中継に入るかの案内とつなぎ替え。
+どの中継に入るかの案内とつなぎ替え、field の公開・招待・ロビー（Chronista Hub が持つ）。
 
 QUIC で下流の Slave を待ち受ける中継のプロセス（`field relay`）は、2026-11-23 に実装した
 （[設計](../design/01-field-program.md) の D22〜D26）。振る舞いは上の「中継」のとおりで、この spec の決め事は変えていない。

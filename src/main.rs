@@ -10,9 +10,13 @@
 //! - `field remove`（`rm`）`down` に加えて、退避した実行ファイルとログも消す
 //!
 //! field は `--field <TARGET>` で指す。`<TARGET>` は正規のアドレス
-//! `#<name>`（手元の field。持ち主は空）か `@<owner>#<name>`。省くと `#studio`。
+//! `#<name>`（手元の field。持ち主は空）か `@<owner>#<name>`。
 //! 旧い `--owner <owner> --name <name>` も使える（`--owner` を省くと手元の field）。
-//! 引数なしの `field up` は、`#studio` を `[::1]:7879` で動かす。
+//! 引数なしの `field up` は、`#hq` を `[::1]:7879` で動かす（どの field を開くかの正本はここ）。
+//!
+//! `watch` / `set` / `relay` / `ps` は field の名前を持たない。`--field` を省くと、つなぐ先に
+//! 一覧（presence の `List`）を聞いて、1 つならそれに入る（`ps` は全部を表示する）。
+//! 無い・複数なら、一覧を添えて断る。
 //!
 //! `watch` / `set` / `relay` のつなぐ先は、field でも中継でもよい（同じ受け答えをする）。
 //!
@@ -43,8 +47,12 @@ mod daemon;
 /// 待ち受け先の既定（Ladyland の既定・lnx-server.toml と揃える）
 const DEFAULT_ADDR: &str = "[::1]:7879";
 
-/// field を指さなかったときの既定（手元の studio）
-const DEFAULT_FIELD: &str = "#studio";
+/// `--field` を省いたとき、つなぐ先に一覧を聞いて待つ長さ（誰も待ち受けていなければ、ここで諦める）
+const LIST_PATIENCE: Duration = Duration::from_secs(3);
+
+/// `up` で field を指さなかったときに動かすもの（手元の hq）。
+/// 入る側（`watch` / `set` / `relay` / `ps`）は既定を持たず、つなぐ先に一覧を聞く
+const DEFAULT_FIELD: &str = "#hq";
 
 #[derive(Parser)]
 #[command(name = "field", version, about = "Chronista Club の field を動かす")]
@@ -122,10 +130,10 @@ enum Command {
     },
 }
 
-/// つなぐ field 1 つ（`watch` / `set` / `relay`）
+/// つなぐ field 1 つ（`watch` / `set` / `relay` / `ps`）
 #[derive(Args)]
 struct Target {
-    /// field（`#<name>` か `@<owner>#<name>`）。省くと `#studio`
+    /// field（`#<name>` か `@<owner>#<name>`）。省くと、つなぐ先に一覧を聞いて決める
     #[arg(long = "field", value_name = "TARGET", conflicts_with_all = ["owner", "name"])]
     field: Option<FieldKey>,
     /// 持ち主（旧い指定。`--name` と組む）
@@ -137,18 +145,49 @@ struct Target {
 }
 
 impl Target {
-    fn resolve(self) -> anyhow::Result<FieldKey> {
+    /// 指された field。指されなければ `None`（つなぐ先に一覧を聞く）
+    fn resolve(self) -> anyhow::Result<Option<FieldKey>> {
         match self.field {
-            Some(key) => Ok(key),
-            None => Ok(legacy_key(self.owner, self.name)?.unwrap_or_else(default_field)),
+            Some(key) => Ok(Some(key)),
+            None => legacy_key(self.owner, self.name),
         }
+    }
+}
+
+/// 入る先を決める: 指されていればそれ。指されていなければ、つなぐ先に一覧を聞いて選ぶ
+async fn pick(key: Option<FieldKey>, connect: SocketAddr) -> anyhow::Result<FieldKey> {
+    if let Some(key) = key {
+        return Ok(key);
+    }
+    let fields = match tokio::time::timeout(LIST_PATIENCE, FieldSlave::list(connect)).await {
+        Ok(listed) => listed.map_err(anyhow::Error::from),
+        Err(_) => Err(anyhow::anyhow!(
+            "{} 秒待っても返事が無い",
+            LIST_PATIENCE.as_secs()
+        )),
+    }
+    .with_context(|| {
+        format!("{connect} に動いている field を聞けない（--field <TARGET> で指すこともできる）")
+    })?;
+    choose(connect, fields)
+}
+
+/// 一覧から 1 つ選ぶ: 1 つならそれ。無い・複数なら、分かるように断る
+fn choose(connect: SocketAddr, fields: Vec<FieldKey>) -> anyhow::Result<FieldKey> {
+    match <[FieldKey; 1]>::try_from(fields) {
+        Ok([only]) => Ok(only),
+        Err(fields) if fields.is_empty() => bail!("{connect} に動いている field が無い"),
+        Err(fields) => bail!(
+            "{connect} には複数の field が動いている（{}）。--field <TARGET> で選んでください",
+            names(&fields)
+        ),
     }
 }
 
 /// 動かす field（`up`）。`--field` は何度でも（1 つのプロセスで複数の field を動かす）
 #[derive(Args)]
 struct UpTarget {
-    /// 動かす field（`#<name>` か `@<owner>#<name>`、何度でも）。省くと `#studio`
+    /// 動かす field（`#<name>` か `@<owner>#<name>`、何度でも）。省くと `#hq`
     #[arg(long = "field", value_name = "TARGET", conflicts_with_all = ["owner", "name"])]
     fields: Vec<FieldKey>,
     /// 持ち主（旧い指定。`--name` と組む）
@@ -249,14 +288,22 @@ async fn main() -> anyhow::Result<()> {
             target,
             connect,
             listen,
-        } => relay(target.resolve()?, connect, listen).await,
-        Command::Watch { target, connect } => watch(target.resolve()?, connect).await,
+        } => {
+            ensure_loopback(listen)?;
+            relay(pick(target.resolve()?, connect).await?, connect, listen).await
+        }
+        Command::Watch { target, connect } => {
+            watch(pick(target.resolve()?, connect).await?, connect).await
+        }
         Command::Set {
             target,
             connect,
             slot,
             value,
-        } => set(target.resolve()?, connect, slot, parse_value(&value)).await,
+        } => {
+            let key = pick(target.resolve()?, connect).await?;
+            set(key, connect, slot, parse_value(&value)).await
+        }
     }
 }
 
@@ -601,7 +648,7 @@ mod tests {
         }
     }
 
-    fn watch_key(args: &[&str]) -> anyhow::Result<FieldKey> {
+    fn watch_key(args: &[&str]) -> anyhow::Result<Option<FieldKey>> {
         match parse(args)?.command {
             Command::Watch { target, .. } => target.resolve(),
             _ => unreachable!(),
@@ -613,11 +660,11 @@ mod tests {
     }
 
     #[test]
-    fn up_without_arguments_runs_local_studio_on_7879() {
+    fn up_without_arguments_runs_local_hq_on_7879() {
         let Command::Up { target, listen, .. } = parse(&["up"]).unwrap().command else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), [key("#studio")]);
+        assert_eq!(target.resolve().unwrap(), [key("#hq")]);
         assert_eq!(listen, "[::1]:7879".parse::<SocketAddr>().unwrap());
     }
 
@@ -645,7 +692,7 @@ mod tests {
         );
         assert_eq!(
             watch_key(&["watch", "--owner", "mako", "--name", "studio"]).unwrap(),
-            key("@mako#studio")
+            Some(key("@mako#studio"))
         );
         // `--name` だけなら手元の field（`#<name>`）
         assert_eq!(
@@ -654,7 +701,7 @@ mod tests {
         );
         assert_eq!(
             watch_key(&["watch", "--name", "live"]).unwrap(),
-            key("#live")
+            Some(key("#live"))
         );
     }
 
@@ -675,8 +722,9 @@ mod tests {
     }
 
     #[test]
-    fn watch_set_relay_default_to_local_studio() {
-        assert_eq!(watch_key(&["watch"]).unwrap(), key("#studio"));
+    fn watch_set_relay_ask_the_endpoint_when_field_is_omitted() {
+        // 既定の名前は持たない（つなぐ先に一覧を聞く）
+        assert_eq!(watch_key(&["watch"]).unwrap(), None);
         let Command::Set {
             target,
             connect,
@@ -686,7 +734,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), key("#studio"));
+        assert_eq!(target.resolve().unwrap(), None);
         assert_eq!(connect, "[::1]:7879".parse::<SocketAddr>().unwrap());
         assert_eq!((slot.as_str(), value.as_str()), ("light", "0.8"));
         let Command::Relay {
@@ -697,8 +745,44 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), key("@mako#studio"));
+        assert_eq!(target.resolve().unwrap(), Some(key("@mako#studio")));
         assert_eq!(connect, "[::1]:7879".parse::<SocketAddr>().unwrap());
+        let Command::Relay { target, .. } =
+            parse(&["relay", "--listen", "[::1]:0"]).unwrap().command
+        else {
+            unreachable!()
+        };
+        assert_eq!(target.resolve().unwrap(), None);
+    }
+
+    fn endpoint() -> SocketAddr {
+        "[::1]:7879".parse().unwrap()
+    }
+
+    #[test]
+    fn choose_one_field_from_the_list() {
+        assert_eq!(choose(endpoint(), vec![key("#hq")]).unwrap(), key("#hq"));
+        assert_eq!(
+            choose(endpoint(), vec![key("@mako#live")]).unwrap(),
+            key("@mako#live")
+        );
+    }
+
+    #[test]
+    fn choose_refuses_empty_and_many() {
+        let none = choose(endpoint(), vec![]).unwrap_err().to_string();
+        assert!(
+            none.contains("[::1]:7879 に動いている field が無い"),
+            "{none}"
+        );
+        let many = choose(endpoint(), vec![key("#hq"), key("@mako#live")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            many.contains("[::1]:7879 には複数の field が動いている（#hq, @mako#live）"),
+            "{many}"
+        );
+        assert!(many.contains("--field <TARGET> で選んでください"), "{many}");
     }
 
     #[test]
@@ -713,7 +797,7 @@ mod tests {
             unreachable!()
         };
         assert!(detach);
-        assert_eq!(target.resolve().unwrap(), [key("#studio")]);
+        assert_eq!(target.resolve().unwrap(), [key("#hq")]);
         assert_eq!(listen, "[::1]:7879".parse::<SocketAddr>().unwrap());
         assert!(matches!(
             parse(&["up", "--detach", "--field", "@mako#live"])
@@ -729,7 +813,7 @@ mod tests {
         let Command::Ps { target, connect } = parse(&["ps"]).unwrap().command else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), key("#studio"));
+        assert_eq!(target.resolve().unwrap(), None);
         assert_eq!(connect, "[::1]:7879".parse::<SocketAddr>().unwrap());
         let Command::Ps { target, .. } = parse(&["ps", "--owner", "mako", "--name", "studio"])
             .unwrap()
@@ -737,7 +821,11 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), key("@mako#studio"));
+        assert_eq!(target.resolve().unwrap(), Some(key("@mako#studio")));
+        let Command::Ps { target, .. } = parse(&["ps", "--field", "#hq"]).unwrap().command else {
+            unreachable!()
+        };
+        assert_eq!(target.resolve().unwrap(), Some(key("#hq")));
 
         assert!(matches!(parse(&["down"]).unwrap().command, Command::Down));
         assert!(matches!(

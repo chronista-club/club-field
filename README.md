@@ -29,13 +29,19 @@ Slave から頼むと、Origin が確定して全員に届ける。
 ## 動かす
 
 ```bash
-cargo run -- up                              # 手元の field `#studio` を [::1]:7879 で持つ（引数なしで動く）
+cargo run -- up                              # 手元の field `#hq` を [::1]:7879 で持つ（引数なしで動く）
 cargo run -- watch                           # 別の端末で。入って、手元の写しの変動を見る
 cargo run -- set   light 0.8                 # 別の端末で。入って、置き換えを頼む
 ```
 
 field は `--field <TARGET>` で指す。`<TARGET>` は `#<name>`（手元の field）か `@<owner>#<name>`（例: `@mako#studio`）。
-省くと `#studio`。旧い `--owner <owner> --name <name>` も使える（`--name` だけなら持ち主は空）。
+旧い `--owner <owner> --name <name>` も使える（`--name` だけなら持ち主は空）。
+
+どのローカル field を開くかの正本は `field up` だけ（省くと `#hq`）。入る側の `watch` / `set` / `relay` / `ps` は
+field の名前を持たない: `--field` を省くと、つなぐ先に一覧（presence の `List`）を聞いて、1 つならそれに入る
+（`ps` は全部を表示する）。動いている field が無い・複数なら、一覧を添えて断る（`--field <TARGET>` で選ぶ）。
+Lnx / Ladyland / DarkNight も、同じ `List` を `Join` の前に呼んで入る先を決める
+（応答は `{"fields":[{"owner":"","name":"hq"}]}`。持ち主 → 名前の順）。
 
 ```bash
 cargo run -- up    --field '#studio' --set light=0.5                     # 初めに要素を置く
@@ -53,8 +59,8 @@ launchd などで常駐させてよい: 標準入力が閉じても終わらず�
 ### 常駐させる（Compose 風、macOS）
 
 ```bash
-cargo run --release -- up -d    # #studio を [::1]:7879 で常駐させ、入れるのを確かめてすぐ返る（up と同じ引数が使える）
-field ps                        # LaunchAgent・pid・退避した実行ファイル・ログ・QUIC で入れるか（止まっていても exit 0）
+cargo run --release -- up -d    # #hq を [::1]:7879 で常駐させ、入れるのを確かめてすぐ返る（up と同じ引数が使える）
+field ps                        # LaunchAgent・pid・退避した実行ファイル・ログ・置いてある field に QUIC で入れるか（止まっていても exit 0）
 field down                      # 止めて LaunchAgent を外す（退避した実行ファイルとログは残る）
 field up -d                     # 次からは退避した実行ファイルで、ビルドなしに起きる
 field remove                    # （rm）止めて、LaunchAgent・退避した実行ファイル・ログを消す
@@ -87,9 +93,10 @@ vp chain run field:up
 中継（`Origin ──QUIC──▶ Relay ──QUIC──▶ Slave`）:
 
 ```bash
-cargo run -- relay --field '#studio' --listen '[::1]:7881'                   # field に入り、下流を待ち受ける
-cargo run -- watch --field '#studio' --connect '[::1]:7881'                  # 中継を通して入る
-cargo run -- set   --field '#studio' --connect '[::1]:7881' light 0.8        # 中継を経て field で確定する
+cargo run -- relay --listen '[::1]:7881'                     # 上流のただ 1 つの field（#hq）に入り、下流を待ち受ける
+cargo run -- watch --connect '[::1]:7881'                    # 中継を通して入る（中継も List に答える）
+cargo run -- set   --connect '[::1]:7881' light 0.8          # 中継を経て field で確定する
+cargo run -- relay --field '@mako#live' --listen '[::1]:7882'  # 上流に field が複数なら --field で選ぶ
 ```
 
 中継の先に、さらに中継を重ねられる（`--connect` に中継の待ち受け先）。

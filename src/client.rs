@@ -8,7 +8,9 @@
 //! 入った後の写し（feed の吸い上げ、`Set` の運び方、同時に出す頼みの数の抑え）は
 //! [`ConnectedSlave`]（`unison::sync`）に任せる。
 //!
-//! 結合テストと `field watch` / `field set` / `field relay` が使う。描画などはしない。
+//! 入る前に、つなぐ先が置いている field の一覧を聞ける（[`FieldSlave::list`]）。
+//!
+//! 結合テストと `field watch` / `field set` / `field relay` / `field ps` が使う。描画などはしない。
 //! 証明書を検証しないので、つなげる先は自分のマシンの中（loopback）だけ。
 
 use std::net::SocketAddr;
@@ -19,7 +21,7 @@ use unison::ProtocolClient;
 use unison::network::{UnisonChannel, UnisonStream};
 
 use crate::core::{FieldInfo, FieldKey, FieldSnapshot};
-use crate::protocol::{FEED, JOIN, JoinReply, JoinRequest, PRESENCE};
+use crate::protocol::{FEED, JOIN, JoinReply, JoinRequest, LIST, ListReply, PRESENCE};
 use crate::sync::{ConnectedSlave, FEED_PATIENCE, FeedAcceptor, Slave};
 
 /// 入れなかった理由。`Refused` の中身は `schemas/field.kdl` の error
@@ -54,6 +56,16 @@ impl FieldSlave {
         Ok(Self { info, slave })
     }
 
+    /// `addr` が置いている field（と中継）の一覧を聞く。入らずに聞いて、つながりを閉じる
+    /// （失敗しても、つながりは残さない）
+    pub async fn list(addr: SocketAddr) -> Result<Vec<FieldKey>, JoinError> {
+        let client = ProtocolClient::insecure_localhost()
+            .map_err(|error| JoinError::Network(error.to_string()))?;
+        let listed = ask_list(&client, addr).await;
+        let _ = client.disconnect().await;
+        listed
+    }
+
     /// 入った field の名札と代
     pub fn info(&self) -> &FieldInfo {
         &self.info
@@ -82,6 +94,24 @@ impl DerefMut for FieldSlave {
     fn deref_mut(&mut self) -> &mut Slave {
         &mut self.slave
     }
+}
+
+/// つなぎ、presence を開き、一覧を聞く
+async fn ask_list(client: &ProtocolClient, addr: SocketAddr) -> Result<Vec<FieldKey>, JoinError> {
+    let network = |error: &dyn std::fmt::Display| JoinError::Network(error.to_string());
+    client
+        .connect(&addr.to_string())
+        .await
+        .map_err(|e| network(&e))?;
+    let channel = client
+        .open_channel(PRESENCE)
+        .await
+        .map_err(|e| network(&e))?;
+    let reply: ListReply = channel
+        .request(LIST, &serde_json::json!({}))
+        .await
+        .map_err(|e| network(&e))?;
+    Ok(reply.fields)
 }
 
 /// つなぎ、presence を開き、入り、feed が開かれるのを待つ

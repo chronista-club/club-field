@@ -11,8 +11,8 @@ use field::client::{FieldSlave, JoinError};
 use field::core::{FieldKey, FieldSnapshot, Place};
 use field::host::Host;
 use field::protocol::{
-    FEED, FieldServer, JOIN, JoinReply, JoinRequest, NAMESPACE, PRESENCE, PROTOCOL_NAME, SET,
-    SetReply, SetRequest,
+    FEED, FieldServer, JOIN, JoinReply, JoinRequest, LIST, ListReply, NAMESPACE, PRESENCE,
+    PROTOCOL_NAME, SET, SetReply, SetRequest,
 };
 use field::relay::RelayHandle;
 use field::sync::{FeedAcceptor, Slave, SlotState, SlotUpdate, SyncError, proto};
@@ -1165,5 +1165,194 @@ async fn join_with_empty_name_is_refused() {
     for key in [FieldKey::new("", ""), FieldKey::new("mako", "")] {
         assert_eq!(refused_reason(&server, &key).await, "no_such_field");
     }
+    server.shutdown().await;
+}
+
+// ── List: この入口が置いている field の一覧（Join の前に名前を知る） ─────
+
+fn hq() -> FieldKey {
+    FieldKey::parse("#hq").unwrap()
+}
+
+/// `List` を生の channel で呼び、応答の JSON をそのまま返す（クライアント 3 つが読む形の確かめ）
+async fn list_json(server: &FieldServer) -> Value {
+    let client = unison::ProtocolClient::insecure_localhost().unwrap();
+    within("つなぐ", client.connect(&server.local_addr().to_string()))
+        .await
+        .unwrap();
+    let channel = within("開く", client.open_channel(PRESENCE)).await.unwrap();
+    let reply: Value = within("一覧を頼む", channel.request(LIST, &json!({})))
+        .await
+        .unwrap();
+    let _ = client.disconnect().await;
+    reply
+}
+
+async fn list(server: &FieldServer) -> Vec<FieldKey> {
+    within("一覧", FieldSlave::list(server.local_addr()))
+        .await
+        .expect("一覧を取れない")
+}
+
+#[tokio::test]
+async fn list_on_empty_host_is_empty() {
+    let (_host, server) = start().await;
+    assert!(list(&server).await.is_empty());
+    assert_eq!(list_json(&server).await, json!({ "fields": [] }));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_returns_the_single_local_field() {
+    let (host, server) = start().await;
+    host.create(hq(), Place::Local, 1).unwrap();
+    assert_eq!(list(&server).await, [hq()]);
+    // JSON の形は厳密に `{"fields":[{"owner":"","name":"hq"}]}`
+    assert_eq!(
+        list_json(&server).await,
+        json!({ "fields": [{ "owner": "", "name": "hq" }] })
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_returns_fields_and_relays_in_key_order() {
+    // 上流に @mako#studio。下流の入れ物に、field 2 つと、その中継を並べる
+    let (upstream_host, upstream) = start().await;
+    upstream_host
+        .create(mako_studio(), Place::Local, 1)
+        .unwrap();
+    let (host, server) = start().await;
+    host.create(FieldKey::new("waki", "live"), Place::Cloud, 1)
+        .unwrap();
+    host.relay(join(&upstream, &mako_studio()).await)
+        .expect("中継を置けない");
+    host.create(hq(), Place::Local, 1).unwrap();
+
+    assert_eq!(
+        list(&server).await,
+        [hq(), mako_studio(), FieldKey::new("waki", "live")]
+    );
+    assert_eq!(
+        list_json(&server).await,
+        json!({ "fields": [
+            { "owner": "", "name": "hq" },
+            { "owner": "mako", "name": "studio" },
+            { "owner": "waki", "name": "live" },
+        ] })
+    );
+    server.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_leaves_no_connection() {
+    let (host, server) = start().await;
+    host.create(hq(), Place::Local, 1).unwrap();
+    assert_eq!(list(&server).await, [hq()]);
+    // 一覧の後に入っている人はいない（List は入ることではない）
+    assert_eq!(host.get(&hq()).unwrap().status().await.unwrap().visitors, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_from_non_field_server_fails_and_leaves_no_connection() {
+    let server = Arc::new(unison::ProtocolServer::with_identity(
+        "not-field",
+        "0.0.0",
+        "example.not_field",
+    ));
+    let handle = server
+        .clone()
+        .listener("[::1]:0")
+        .spawn()
+        .await
+        .expect("サーバが立ち上がらない");
+    let failed = within("一覧", FieldSlave::list(handle.local_addr())).await;
+    assert!(
+        matches!(failed, Err(JoinError::Network(_))),
+        "{:?}",
+        failed.ok()
+    );
+    within("つながりが閉じる", async {
+        while server.active_connection_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let _ = handle.shutdown().await;
+}
+
+/// Lnx / Ladyland / DarkNight の入り方: 同じ presence で List → Join → Set（→ List も答える）
+#[tokio::test]
+async fn list_then_join_then_set_on_one_presence() {
+    let (host, server) = start().await;
+    let field = host.create(hq(), Place::Local, 1).unwrap();
+    let mut other = join(&server, &hq()).await;
+
+    let client = unison::ProtocolClient::insecure_localhost().unwrap();
+    let feed = FeedAcceptor::register(&client, FEED).await;
+    within("つなぐ", client.connect(&server.local_addr().to_string()))
+        .await
+        .unwrap();
+    let channel = within("開く", client.open_channel(PRESENCE)).await.unwrap();
+
+    // List: 入っていなくても答える
+    let listed: ListReply = within("一覧", channel.request(LIST, &json!({})))
+        .await
+        .unwrap();
+    assert_eq!(listed.fields, [hq()]);
+
+    // 一覧の先頭に、同じ channel のまま入る
+    let target = &listed.fields[0];
+    let joined: JoinReply = within(
+        "入る",
+        channel.request(
+            JOIN,
+            &JoinRequest {
+                owner: target.owner.clone(),
+                name: target.name.clone(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(joined, JoinReply::Joined(_)), "{joined:?}");
+    let _feed = feed.wait(PATIENCE).await.expect("feed が開かれない");
+
+    let reply: SetReply = within(
+        "頼む",
+        channel.request(SET, &SetRequest::from_json("light", &json!(0.8))),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&reply, SetReply::Set(update) if update.rev == 1),
+        "{reply:?}"
+    );
+    until(&mut other, "ほかの人に届く", |slave| {
+        slave.get("light") == Some(state(1, json!(0.8)))
+    })
+    .await;
+
+    // 入った後も List は答え、入っていることは変わらない（もう一度 Set が通る）
+    let listed: ListReply = within("入った後の一覧", channel.request(LIST, &json!({})))
+        .await
+        .unwrap();
+    assert_eq!(listed.fields, [hq()]);
+    let reply: SetReply = within(
+        "もう一度頼む",
+        channel.request(SET, &SetRequest::from_json("light", &json!(0.5))),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&reply, SetReply::Set(update) if update.rev == 2),
+        "{reply:?}"
+    );
+    assert_eq!(field.status().await.unwrap().visitors, 2);
+
+    let _ = client.disconnect().await;
+    drop(other);
     server.shutdown().await;
 }
