@@ -1,7 +1,8 @@
 //! 結合テスト: `field` コマンドを常駐させたときの振る舞い（launchd などで動かす形）。
 //!
-//! - 標準入力がすぐ閉じても（`< /dev/null`）終わらず、QUIC で `#studio` に入れる
+//! - 標準入力がすぐ閉じても（`< /dev/null`）終わらず、QUIC で `#hq`（引数なしの既定）に入れる
 //! - SIGTERM で field を止めてから、正常に（exit 0）終わる（`field relay` も同じ）
+//! - `--field` を省いた `set` / `watch` / `relay` / `ps` は、つなぐ先に一覧（`List`）を聞いて決める
 #![cfg(unix)]
 
 use std::net::SocketAddr;
@@ -82,22 +83,48 @@ fn studio() -> FieldKey {
     FieldKey::parse("#studio").unwrap()
 }
 
+fn hq() -> FieldKey {
+    FieldKey::parse("#hq").unwrap()
+}
+
+/// `field` を一度動かして、終わるまで待つ（`set` / `ps` / 断られる `watch`）
+async fn run(args: &[&str]) -> std::process::Output {
+    within(
+        &format!("field {args:?}"),
+        Command::new(env!("CARGO_BIN_EXE_field"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .expect("field を動かせない")
+}
+
+fn text(output: &std::process::Output) -> String {
+    format!(
+        "status {:?}\n--- stdout\n{}--- stderr\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
 #[tokio::test]
 async fn up_survives_stdin_eof_and_stops_on_sigterm() {
-    // 引数なし（既定の `#studio`）で、待ち受けだけ空いているポートにする
+    // 引数なし（既定の `#hq`）で、待ち受けだけ空いているポートにする
     let mut up = Daemon::spawn(&["up", "--listen", "[::1]:0", "--set", "light=0.8"]).await;
 
     // 標準入力はすぐ閉じているが、終わらない
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(up.is_running(), "標準入力が閉じて終わってしまった");
 
-    // QUIC で `#studio` に入れて、頼みも通る
-    let slave = within("入る", FieldSlave::join(up.addr, &studio()))
+    // QUIC で `#hq` に入れて、頼みも通る
+    let slave = within("入る", FieldSlave::join(up.addr, &hq()))
         .await
-        .expect("#studio に入れない");
+        .expect("#hq に入れない");
     assert_eq!(
         (slave.info().owner.as_str(), slave.info().name.as_str()),
-        ("", "studio")
+        ("", "hq")
     );
     assert_eq!(slave.get("light").map(|s| s.value()), Some(json!(0.8)));
     let confirmed = within("頼む", slave.set("camera", json!("wide")))
@@ -143,19 +170,11 @@ async fn up_runs_many_fields_in_one_process() {
 async fn relay_stops_on_sigterm() {
     let up = Daemon::spawn(&["up", "--listen", "[::1]:0", "--set", "light=1"]).await;
     let connect = up.addr.to_string();
-    let mut relay = Daemon::spawn(&[
-        "relay",
-        "--field",
-        "#studio",
-        "--connect",
-        &connect,
-        "--listen",
-        "[::1]:0",
-    ])
-    .await;
-    let leaf = within("中継に入る", FieldSlave::join(relay.addr, &studio()))
+    // `--field` を省くと、上流に一覧を聞いて、ただ 1 つの `#hq` を中継する
+    let mut relay = Daemon::spawn(&["relay", "--connect", &connect, "--listen", "[::1]:0"]).await;
+    let leaf = within("中継に入る", FieldSlave::join(relay.addr, &hq()))
         .await
-        .expect("中継の #studio に入れない");
+        .expect("中継の #hq に入れない");
     assert_eq!(leaf.get("light").map(|s| s.value()), Some(json!(1)));
     assert!(relay.is_running());
 
@@ -164,4 +183,148 @@ async fn relay_stops_on_sigterm() {
     assert!(rest.iter().any(|line| line == "止める"), "{rest:?}");
     let (status, _) = up.terminate().await;
     assert!(status.success(), "exit 0 で終わらない: {status:?}");
+}
+
+#[tokio::test]
+async fn set_watch_ps_find_the_only_field() {
+    let up = Daemon::spawn(&["up", "--listen", "[::1]:0", "--set", "light=0.8"]).await;
+    let connect = up.addr.to_string();
+
+    // set: `--field` なしで `#hq` に入り、頼みが確定する
+    let out = run(&["set", "--connect", &connect, "light", "0.5"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("light = 0.5（rev 2）"),
+        "{}",
+        text(&out)
+    );
+
+    // ps: 一覧の field を表示する
+    let out = run(&["ps", "--connect", &connect]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    let ps = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(ps.contains("field: running — #hq（"), "{}", text(&out));
+    assert!(ps.contains("要素 1 個"), "{}", text(&out));
+
+    // watch: `--field` なしで `#hq` に入る
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_field"))
+        .args(["watch", "--connect", &connect])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("field watch を動かせない");
+    let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let first = within("watch の最初の行", lines.next_line())
+        .await
+        .unwrap()
+        .expect("watch が何も出さずに終わった");
+    assert!(first.starts_with("入った: #hq（"), "{first}");
+    let _ = watch.kill().await;
+
+    let (status, _) = up.terminate().await;
+    assert!(status.success(), "exit 0 で終わらない: {status:?}");
+}
+
+#[tokio::test]
+async fn many_fields_need_a_target() {
+    let up = Daemon::spawn(&[
+        "up",
+        "--listen",
+        "[::1]:0",
+        "--field",
+        "@mako#live",
+        "--field",
+        "#hq",
+    ])
+    .await;
+    let connect = up.addr.to_string();
+    let expected = format!(
+        "{connect} には複数の field が動いている（#hq, @mako#live）。--field <TARGET> で選んでください"
+    );
+
+    // set / watch / relay は、一覧を添えて断る（入らない・待ち受けない）
+    for args in [
+        vec!["set", "--connect", connect.as_str(), "light", "1"],
+        vec!["watch", "--connect", connect.as_str()],
+        vec![
+            "relay",
+            "--connect",
+            connect.as_str(),
+            "--listen",
+            "[::1]:0",
+        ],
+    ] {
+        let out = run(&args).await;
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&expected),
+            "{args:?}: {}",
+            text(&out)
+        );
+    }
+
+    // `--field` で選べば入れる
+    let out = run(&[
+        "set",
+        "--connect",
+        &connect,
+        "--field",
+        "@mako#live",
+        "camera",
+        "wide",
+    ])
+    .await;
+    assert!(out.status.success(), "{}", text(&out));
+
+    // ps は全部を表示する（持ち主 → 名前の順）
+    let out = run(&["ps", "--connect", &connect]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    let ps = String::from_utf8_lossy(&out.stdout).into_owned();
+    let hq_at = ps
+        .find("field: running — #hq（")
+        .unwrap_or_else(|| panic!("{}", text(&out)));
+    let live_at = ps
+        .find("field: running — @mako#live（")
+        .unwrap_or_else(|| panic!("{}", text(&out)));
+    assert!(hq_at < live_at, "{}", text(&out));
+
+    // `--field` で指せば、その 1 つだけ
+    let out = run(&["ps", "--connect", &connect, "--field", "@mako#live"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    let ps = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        ps.contains("field: running — @mako#live（"),
+        "{}",
+        text(&out)
+    );
+    assert!(!ps.contains("#hq"), "{}", text(&out));
+
+    let (status, _) = up.terminate().await;
+    assert!(status.success(), "exit 0 で終わらない: {status:?}");
+}
+
+#[tokio::test]
+async fn nothing_listening_is_stopped_for_ps_and_an_error_for_set() {
+    // 空いているポート（誰も待ち受けていない）
+    let port = std::net::UdpSocket::bind("[::1]:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let connect = format!("[::1]:{port}");
+    let out = run(&["ps", "--connect", &connect]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("field: stopped"),
+        "{}",
+        text(&out)
+    );
+    let out = run(&["set", "--connect", &connect, "light", "1"]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("に動いている field を聞けない"),
+        "{}",
+        text(&out)
+    );
 }

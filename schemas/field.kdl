@@ -3,7 +3,7 @@
 // 仕様: docs/spec/01-field.md ／ 設計: docs/design/01-field-program.md
 //
 // 入った人の手元には、field の写し（Slave）ができる。道は 2 本:
-// - presence（入る人が開く）: 入る（Join）と、置き換えの頼み（Set）
+// - presence（入る人が開く）: 一覧（List）、入る（Join）と、置き換えの頼み（Set）
 // - feed（field が開く）: 要素の変動（Update）。入った人の Slave が吸い上げる
 //
 // 「出ていく」という操作は無い。presence を閉じることが、出ていくこと。
@@ -17,6 +17,16 @@ protocol "field" version="0.1.0" {
     namespace "club.chronista.field"
 
     channel "presence" from="client" lifetime="persistent" {
+        // この入口が置いている field（と中継）の一覧。持ち主 → 名前の順（手元の field が先頭）。
+        // Join の前でも後でも答え、入っていることは変えない。List だけ聞いて閉じてもよいし、
+        // 同じ channel のまま続けて Join してもよい（クライアントは field の名前を持たずに入れる）。
+        // fields: [{ "owner": string, "name": string }]（手元の field は owner が ""）
+        request "List" description="List hosted fields on this endpoint." {
+            returns "ListReply" {
+                field "fields" type="json" required=#true
+            }
+        }
+
         // 入る。1 つの channel で入れる field は 1 つ。
         // 応答は、その時点の field の状態。入れないときは error だけが返る。
         // 応答の前に、field の側から feed が開かれる

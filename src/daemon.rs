@@ -71,8 +71,9 @@ async fn start(
     bail!(UNSUPPORTED)
 }
 
-/// `field ps`: 常駐の様子と、QUIC で入れるか。止まっていても exit 0
-pub async fn ps(key: FieldKey, connect: SocketAddr) -> anyhow::Result<()> {
+/// `field ps`: 常駐の様子と、QUIC で入れるか。止まっていても exit 0。
+/// field を指さなければ、つなぐ先に一覧を聞いて、置いてある field を全部表示する
+pub async fn ps(key: Option<FieldKey>, connect: SocketAddr) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     match ServicePaths::from_env() {
         Ok(paths) => mac::print_service(&paths),
@@ -81,7 +82,33 @@ pub async fn ps(key: FieldKey, connect: SocketAddr) -> anyhow::Result<()> {
     #[cfg(not(target_os = "macos"))]
     println!("常駐: launchd は macOS だけ。QUIC で入れるかだけを見る");
 
-    match tokio::time::timeout(JOIN_PATIENCE, FieldSlave::join(connect, &key)).await {
+    let keys = match key {
+        Some(key) => vec![key],
+        None => match tokio::time::timeout(JOIN_PATIENCE, FieldSlave::list(connect)).await {
+            Ok(Ok(keys)) if keys.is_empty() => {
+                println!("field: stopped — {connect} に動いている field が無い");
+                return Ok(());
+            }
+            Ok(Ok(keys)) => keys,
+            Ok(Err(error)) => {
+                println!("field: stopped — {connect} に動いている field を聞けない（{error}）");
+                return Ok(());
+            }
+            Err(_) => {
+                println!("field: stopped — {connect} から返事が無い");
+                return Ok(());
+            }
+        },
+    };
+    for key in &keys {
+        print_field(key, connect).await;
+    }
+    Ok(())
+}
+
+/// field 1 つに入って様子を表示し、すぐ出ていく
+async fn print_field(key: &FieldKey, connect: SocketAddr) {
+    match tokio::time::timeout(JOIN_PATIENCE, FieldSlave::join(connect, key)).await {
         Ok(Ok(slave)) => {
             let info = slave.info().clone();
             let slots = slave.snapshot().slots.len();
@@ -96,7 +123,6 @@ pub async fn ps(key: FieldKey, connect: SocketAddr) -> anyhow::Result<()> {
         Ok(Err(error)) => println!("field: stopped — {connect} の {key} に入れない（{error}）"),
         Err(_) => println!("field: stopped — {connect} から返事が無い"),
     }
-    Ok(())
 }
 
 /// `field down`: 止めて LaunchAgent を外す。退避した実行ファイルとログは残す

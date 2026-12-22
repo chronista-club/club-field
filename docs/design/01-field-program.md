@@ -8,7 +8,8 @@
   正規のアドレス `#<name>` / `@<owner>#<name>`、既定の待ち受け `[::1]:7879`、1 プロセスで複数の field、
   SIGTERM で止まる常駐（launchd）を足した（2026-12-19、D13 の改め・D29〜D32）。
   Compose 風の常駐のライフサイクル（`field up -d` / `ps` / `down` / `remove`）と VP Chains（`field:up` / `field:ps` /
-  `field:down` / `field:remove`）を足した（2026-12-20、D33〜D37）
+  `field:down` / `field:remove`）を足した（2026-12-20、D33〜D37）。
+  presence の `List`（入口が置いている field の一覧）、入る側の自動解決、`field up` の既定を `#hq` にした（2026-12-22、D38〜D40）
 - 仕様: [`docs/spec/01-field.md`](../spec/01-field.md)
 - モデル: [`docs/model/field.qnt`](../model/field.qnt)
 - コード: このレポ（`src/`、`schemas/`、`tests/`）
@@ -19,16 +20,18 @@
 field が自動で同期するプログラム。
 
 ```bash
-cargo run -- up                                   # 手元の field `#studio` を [::1]:7879 で持つ（引数なしで動く）
+cargo run -- up                                   # 手元の field `#hq` を [::1]:7879 で持つ（引数なしで動く）
 cargo run -- up    --field '#studio' --set light=0.5
-cargo run -- watch                                # 入って、手元の Slave の変動を見る（既定 `#studio`）
-cargo run -- set   light 0.8                      # 入って、置き換えを頼む
+cargo run -- watch                                # 入って、手元の Slave の変動を見る（つなぐ先に一覧を聞き、1 つならそれ。D39）
+cargo run -- set   light 0.8                      # 入って、置き換えを頼む（同上）
 cargo run -- watch --field '@mako#studio'         # 持ち主付きの field を指す
 cargo run -- up    --field '#studio' --field '@anycreative#anycreative-hq'   # 1 プロセスで複数の field
 ```
 
 field は `--field <TARGET>` で指す。`<TARGET>` は正規のアドレス `#<name>`（手元の field。持ち主は空）か
-`@<owner>#<name>`（D29）。省くと `#studio`。旧い `--owner <owner> --name <name>` もそのまま使える（D30）。
+`@<owner>#<name>`（D29）。旧い `--owner <owner> --name <name>` もそのまま使える（D30）。
+省いたとき、`up` は `#hq` を動かし（D38）、入る側の `watch` / `set` / `relay` / `ps` はつなぐ先に一覧（`List`）を聞いて決める
+（1 つならそれ。無い・複数なら一覧を添えて断る。`ps` は全部を表示する。D39、D40）。
 
 `field up` の標準入力に `<要素> <値>`（例: `camera wide`）を打つと、持ち主として直接置き換えられる。
 field が複数のときは `<TARGET> <要素> <値>`（例: `#studio camera wide`）、`--set` は `"<TARGET> <要素>=<値>"`（D31）。
@@ -38,8 +41,8 @@ field が複数のときは `<TARGET> <要素> <値>`（例: `#studio camera wid
 常駐（Compose 風。macOS の launchd のユーザー LaunchAgent。D33〜D37）:
 
 ```bash
-cargo run --release -- up -d                      # #studio を [::1]:7879 で常駐させ、入れるのを確かめてすぐ返る
-field ps                                          # LaunchAgent・pid・退避した実行ファイル・ログ・QUIC で入れるか（止まっていても exit 0）
+cargo run --release -- up -d                      # #hq を [::1]:7879 で常駐させ、入れるのを確かめてすぐ返る
+field ps                                          # LaunchAgent・pid・退避した実行ファイル・ログ・置いてある field に QUIC で入れるか（止まっていても exit 0）
 field down                                        # 止めて LaunchAgent を外す（退避した実行ファイルとログは残す）
 field up -d                                       # 退避した実行ファイルでビルドなしに起きる（0.3 秒ほど）
 field remove                                      # （rm）止めて、LaunchAgent・退避した実行ファイル・ログを消す
@@ -52,7 +55,8 @@ field remove                                      # （rm）止めて、LaunchAg
 中継（`Origin ──QUIC──▶ Relay ──QUIC──▶ Slave`）:
 
 ```bash
-cargo run -- relay --field '@mako#studio' --listen '[::1]:7881'                            # field に入り、下流を待ち受ける
+cargo run -- relay --listen '[::1]:7881'                                                   # 上流のただ 1 つの field に入り、下流を待ち受ける
+cargo run -- relay --field '@mako#studio' --listen '[::1]:7881'                            # 上流に field が複数なら --field で選ぶ
 cargo run -- relay --field '@mako#studio' --connect '[::1]:7881' --listen '[::1]:7882'     # 中継の先にさらに中継（何段でも）
 cargo run -- watch --field '@mako#studio' --connect '[::1]:7882'                           # 中継を通して入る
 cargo run -- set   --field '@mako#studio' --connect '[::1]:7882' light 0.8                 # 中継を経て Origin で確定する
@@ -104,7 +108,7 @@ cargo run -- set   --field '@mako#studio' --connect '[::1]:7882' light 0.8      
 | runtime | `src/runtime.rs` | field を 1 タスクで動かす | なし |
 | relay | `src/relay.rs` | 中継（`unison::sync::Relay`）に上流の field の名札を付け、`Host` で鍵から引けるようにする | なし（預かった写しの上流への口が、ネットワークを使う） |
 | host | `src/host.rs` | field と中継の入れ物 | なし |
-| protocol | `src/protocol.rs`、`schemas/field.kdl` | `Join`（名札で入る先を引き、名札の付いた状態を返す）。`Set` と `Update` は unison の部品で受け答えする。field にも中継にも同じ道で入れる | ネットワーク |
+| protocol | `src/protocol.rs`、`schemas/field.kdl` | `List`（置いているものの鍵の一覧）、`Join`（名札で入る先を引き、名札の付いた状態を返す）。`Set` と `Update` は unison の部品で受け答えする。field にも中継にも同じ道で入れる | ネットワーク |
 | client | `src/client.rs` | 名札で入り、手元に `ConnectedSlave` を持つクライアント | ネットワーク |
 | main | `src/main.rs` | `field up` / `field relay` / `field watch` / `field set` / `field ps` / `field down` / `field remove` | 引数、端末 |
 | daemon | `src/daemon.rs`（bin） | 常駐のライフサイクル。引数を確かめ、launchd を呼び、QUIC で入れるか確かめて表示する。launchd の無い OS では `up -d` / `down` / `remove` を断り、`ps` は QUIC だけを見る | launchd、ネットワーク、ファイル |
@@ -146,7 +150,7 @@ cargo run -- set   --field '@mako#studio' --connect '[::1]:7882' light 0.8      
 | D27 | club-unison の版の決め方 | crates.io の版で指定する（`club-unison = "2.5"`。`Cargo.lock` は 2.5.0） | `unison::sync` が crates.io の 2.4 に入り、2.5 で既定の証明書が ECDSA P-384、QUIC / WebTransport 鍵交換が耐量子ハイブリッド `X25519MLKEM768`（非対応 peer へ自動フォールバック）になった |
 | D28 | field の入口の組み方 | `unison::sync` の既製の入口（`SyncServer` / `serve_sync_channel` / `SyncTarget`、`ConnectedSlave::join`）は使わない。presence の応対と `Join` は field が持ち、`Set` / `Update` / feed / 入った後の写しは unison の部品（`spawn_feed`・`parse_set_request`・`into_set_reply`、`FeedAcceptor`・`ConnectedSlave::attach`）で組む。道の名前（`presence` / `feed`）とスキーマ（`schemas/field.kdl`）は変えない | 既製の入口は「1 つの待ち受け = 配り手 1 つ」で、`Join` に中身が無く、応答は名札の無い状態。field は 1 つの待ち受けに複数の field と中継を置き（D4、D22）、`Join` の名札で入る先を引き、応答に名札を付ける。部品で組めば、下流から見た受け答え（結合テスト 23 件）は 1 つも変わらない（PR #4 の時点。club-unison 2.4 で、部品の `spawn_feed` が書く `Update` の wire は JSON から buffa になった。field の protocol の version は 0.1.0 のまま据え置く。まだ外に出していない） |
 | D29 | field のアドレス | 正規のアドレスは `@<owner>#<name>`。持ち主を省いた `#<name>` は手元の field で、`owner` は空（`""`）。`@local` のような予約語は作らない。`FieldKey::parse` / `FromStr` で読み、`FieldKey::canonical` / `Display` で書く。空・空白入り（前後も含む）・`#` が無い / 2 つ以上・名前が空・`@` の後が空・先頭の `@` が無い持ち主・持ち主や名前に余分な `@` は読まない。鍵として正しいか（名前が空でない、持ち主にも名前にも `#` / `@` / 空白が無い）は `FieldKey::check` で、`Field::try_new`（`FieldError::InvalidKey`）と `Host::create`（`HostError::InvalidKey`）が作る前に確かめる。`Field::new` は正しくない鍵で panic する（鍵が正しいと分かっているとき用）。wire（`Join` の `owner` / `name`）は変えない | Ladyland の `ClubFieldTarget`（PR #93）と同じ文法にして、どちらが書いたアドレスも同じ鍵になるようにする。ただし Ladyland は前後の空白を落としてから読むが、field は前後の空白も断る（task の仕様のとおり。CLI の引数に前後の空白が入ることはまず無い）。正しい鍵は `parse(canonical())` で元に戻る。名前が空の field は作れないので、名前が空の `Join` は `no_such_field` で断られる |
-| D30 | 旧い指定との共存 | `--field` と `--owner` / `--name` は混ぜられない（clap が断る）。`--owner` だけでは断る（`--name` が要る）。`--name` だけなら持ち主は空（`#<name>` と同じ）。どれも無ければ `#studio`。旧い指定の鍵も D29 で確かめる | `--name` だけを手元の field にすれば、`#<name>` の持ち主を省く決まりと揃う |
+| D30 | 旧い指定との共存 | `--field` と `--owner` / `--name` は混ぜられない（clap が断る）。`--owner` だけでは断る（`--name` が要る）。`--name` だけなら持ち主は空（`#<name>` と同じ）。どれも無ければ、`up` は `#hq`（D38）、入る側は一覧から決める（D39。2026-12-22 までは、どちらも `#studio`）。旧い指定の鍵も D29 で確かめる | `--name` だけを手元の field にすれば、`#<name>` の持ち主を省く決まりと揃う |
 | D31 | 1 プロセスで複数の field | `field up --field A --field B …`。同じアドレスを 2 回は断る。field が 1 つなら標準入力 `<要素> <値>`・`--set <要素>=<値>`（前と同じ）。複数なら `<TARGET> <要素> <値>`・`--set "<TARGET> <要素>=<値>"`（アドレスに空白は入らないので、空白で切る）。頭の語がアドレスとして読めれば、field が 1 つでも `<TARGET>` として扱う（動かしていない field なら断る）。表示の行の頭に field のアドレスを付ける。止めるときは全部止めてから待ち受けをやめる | 手元で studio と別の field を 1 つの常駐で持てるようにする。1 つのときの使い勝手は変えない。いつも `<TARGET>` を付けるスクリプトが、1 つのときに `#studio` という要素を作ってしまわないよう、1 つのときも頭のアドレスを読む（moody-blues の指摘） |
 | D32 | 常駐と止め方 | Unix では Ctrl-C（SIGINT）に加えて SIGTERM でも、field を（全部）止める → 待ち受けをやめる、の順で終わり、exit 0（`field relay` / `field watch` も同じ合図）。合図の受け口は待ち受けを始める前に置く。標準入力が閉じても終わらない | launchd などは SIGTERM で止める。受け口を置く前に届いた SIGTERM は既定の動き（いきなり死ぬ）になるので、先に置く |
 | D33 | 常駐のライフサイクル（Compose 風） | `field up -d`（`--detach`）で常駐させてすぐ返る。`field ps` で様子、`field down` で止めて LaunchAgent を外す、`field remove`（`rm`）でさらに退避した実行ファイルとログも消す。`-d` の無い `field up` はそのまま（フォアグラウンド）。`up -d` は `up` と同じ確かめ（`ensure_loopback`・`--field` / `--owner` / `--name`・`--set` の形）を起こす前に済ませ、`--listen` のポート 0 は断る（どこで待ち受けたか確かめられない） | ladyland / dark-night / club-field の VP Chains から、手元の `#studio` をワンショットで起こす・見る・止める・片付けるため（task `mem_1CiBSr6oMGSfgudi1JqdmZ`） |
@@ -154,6 +158,9 @@ cargo run -- set   --field '@mako#studio' --connect '[::1]:7882' light 0.8      
 | D35 | 実行ファイルの退避 | `current_exe()` を `~/.local/share/club-field/bin/field` へ写す。同じディレクトリの一時ファイル（`field.new.<pid>`）に写して 0o755 にしてから rename で差し替える（上書きしない）。`canonicalize` して同じファイルなら写さない。`down` は退避した実行ファイルとログを残し、`remove` だけが消す | `target/` はビルドのたびに変わり、mbx では symlink の先にある。macOS（ARM64）では走っている実行ファイルを上書きするとコード署名の vnode キャッシュが壊れ、次の起動が SIGKILL される。退避を残せば次の `up -d` はビルドなしで起きる |
 | D36 | 起きたことの確かめ方 | `bootstrap` の後、launchd の job に pid が付き、最初の field に `FieldSlave::join` で入れて、その代（起動した時刻）が `bootstrap` の直前より後になるまで、最大 10 秒待つ（入れたら `leave`）。名札・代・待ち受け・pid・ログの置き場を出して exit 0。`bootstrap` が失敗したときも、起きないときも、job を降ろし、plist を外し、ログの最後の 20 行を添えて失敗する。`ps` は QUIC で 3 秒まで待ち、入れなければ `stopped` と出して、動いていても止まっていても exit 0 | 前から同じポートで待ち受けている別の `field up` に入って「起きた」と見誤らないよう、代で見分ける。起きないまま載せておくと、異常終了のたびに起こし直され、次のログインでも起きる。待つ長さは task の「最大 5 秒ほど」より長くした（初めて写した実行ファイルの起動は、macOS の検査で遅れることがある）。`ps` は VP の `field:ps` が赤（Failed）にならずに様子を見られるよう、常に exit 0 |
 | D37 | 試すときの隔離と OS | `CLUB_FIELD_SERVICE_LABEL`（ラベル）と `CLUB_FIELD_SERVICE_HOME`（`HOME` の代わり）で差し替える。置き場の名前はラベルから（`club.chronista.field.test.42` → `club-field.test.42`）。ラベルは `club.chronista.field` か `club.chronista.field.<[A-Za-z0-9._-]>` だけ（ほかのアプリの job・plist・置き場を止めたり消したりしない）。本番のラベルのまま置き場だけを差し替えるのは、どのコマンドでも断る（launchd の job は置き場によらないので、本物の常駐に触れる）。本番以外のラベルで本番のポート 7879 か本当の `HOME` を使う `up -d` は断る。launchd の無い OS では `up -d` / `down` / `remove` を断り、`ps` は QUIC で入れるかだけを見る。計算（置き場・隔離・plist・`ProgramArguments`・`launchctl print` の読み取り・退避）はどの OS でもテストし、launchd を呼ぶ部分だけ `#[cfg(target_os = "macos")]` | 結合テストが本物の launchd に載せても、本番の常駐・置き場・ポートに触れない（`lnx` の `isolation_problems` と同じ作法）。CI は Ubuntu で回る |
+| D38 | 手元で開く field の正本 | 引数なしの `field up` / `field up -d`（VP Chain `field:up`）は `#hq` を動かす（`DEFAULT_FIELD`）。どのローカル field を開くかを決めるのは club-field のここだけ | mako の裁定（`mem_1CiGQ2N7oEWaxU7eZrnL54`、「#hq 切り替えまで」）。公開・招待・ロビーは Chronista Hub が持ち、各クライアントは名前を持たない（D39）ので、名前を変えるのはここ 1 か所で済む |
+| D39 | presence の `List` | 入口が置いているもの（field と中継）全部の鍵を `ListReply { fields: Vec<FieldKey> }`（`{"fields":[{"owner":"","name":"hq"}]}`）で返す。順は `FieldKey` の `Ord`（持ち主 → 名前。手元の field が先頭。`Host::all_fields`）。`joined` に触れず、入る前でも入った後でも答える。クライアントは `FieldSlave::list`（つなぐ → presence を開く → `List` → 切る。失敗しても必ず切る） | Lnx / Ladyland / DarkNight と `field watch` / `set` / `relay` / `ps` が field の名前を持たずに入れるようにする。Lnx などは同じ presence のまま `List` → `Join` と続けるので、`List` が入ることを変えてはいけない。中継も同じ入口なので、中継の下流も同じやり方で入る先を決められる |
+| D40 | 入る側の決め方 | `--field`（か `--owner` / `--name`）を省いた `watch` / `set` / `relay` は、つなぐ先に `List` を聞き（3 秒まで待つ）、1 つならそれに入る。無ければ「`<connect>` に動いている field が無い」、複数なら「`<connect>` には複数の field が動いている（`#hq, @mako#live`）。`--field <TARGET>` で選んでください」で断る。`ps` は一覧の field に 1 つずつ入って全部を表示し、聞けない・返事が無い・無いときも `field: stopped` と出して exit 0（D36）。指せば、前と同じくその 1 つに入る | 黙って先頭を選ぶと、複数動いているときに違う field へ頼みを出してしまう。`List` を待つ長さを決めないと、誰も待ち受けていないとき QUIC の接続が諦めるまで（60 秒ほど）黙って待つ（`--field` で指したときの `Join` は前のまま待つ） |
 
 D1〜D5 は mako の承認（2026-11-22「ok」）。D6〜D13 は claude の案で、同じ承認のもとで進めた。
 D5〜D7 の見直し、D9、D14〜D21 は、2026-11-23 の mako の裁定（GO、「あとはrecommendでOK」）のもとで claude が決めた。
@@ -168,6 +175,9 @@ lead から渡された task（`mem_1Ci8fowoJvu6nbnYeQEWWY`）の仕様（アド
 細部（D30 の `--name` だけの扱い、D31 の複数のときの入力の形）を claude が決めた。
 D33〜D37 は、同じ Epic の task（`mem_1CiBSr6oMGSfgudi1JqdmZ`、依頼元 ladyland）の確定仕様に沿って、
 細部（ポート 0 を断る、代で起きたことを見分ける、起きなければ降ろして plist を外す、待つ長さ、置き場の名前の導出、ラベルの名前空間）を claude が決めた。ラベルの名前空間・本番のラベルでの置き場の差し替えを断ること・降ろしてから plist を差し替える順は moody-blues の指摘。
+D38〜D40 は、mako の裁定（`mem_1CiGQ2N7oEWaxU7eZrnL54`）を受けて lead から渡された task（依頼元 lnx）の仕様
+（`List` の形と順、`List` が `joined` を変えないこと、`#hq`、0 / 1 / 複数のときの振る舞い）に沿って、
+細部（`List` を待つ長さ 3 秒、`ps` の表示の順と失敗の出し方）を claude が決めた。
 
 D2 と D3 は、当初 `chronista.club` レポの `field/` に置く案で承認され、そのとおり実装した。
 その後「ポータルとサーバが同居している」ことから、マージ前に別レポへ移すと mako が決め、
@@ -190,6 +200,8 @@ chronista-club の決まり（2026-05-15）に合わせている。
 
 | 操作 | 道 | 向き | 中身 |
 |---|---|---|---|
+| `List`（request） | presence | 入る人 → 入口 | 無し（`{}`）。入る前でも入った後でも答え、入っていることを変えない（D39） |
+| `List` の応答 | presence | 入口 → 入る人 | `{"fields": [{"owner": "", "name": "hq"}, …]}`。置いているもの（field と中継）全部の鍵（`Vec<FieldKey>`）、持ち主 → 名前の順 |
 | `Join`（request） | presence | 入る人 → field | `owner`、`name` |
 | `Join` の応答 | presence | field → 入る人 | その時点の状態（名札と要素）。入れなかったら `error` |
 | `Set`（request） | presence | 入った人 → field | `slot`、`value`（JSON）。buffa の形（`SetRequestProto` の `slot`、`payload`）でも受け取る。field に直接入っていればそのバイト列のまま確定し、中継に入っていれば上流へ JSON で運ぶ（D18） |
@@ -303,12 +315,12 @@ cargo test
 | core | `src/core.rs` | 27 | アドレス（`#<name>` / `@<owner>#<name>`）の読み書きと、読まない形の境界（D29）、名前が空の field は作れない。操作ごとの振る舞い。`set_bytes` は JSON でないバイト列もそのまま正本にし、`set` と同じ rev の列・同じ断り方。`with_slot` で protobuf を写さずに読む。IO なし |
 | runtime | `src/runtime.rs` | 12 | 受け取りが遅い人には最新だけが残る、戻らない、先に進まない、止まる。`set_bytes` のバイト列は、タスクへ渡す間に写されない（同じバッファのまま） |
 | relay | `src/relay.rs` | 4 | field が足したものだけ: 中継に入ると上流の field の名札が付いた状態と以後の変動が来る、上流が止まる・中継が止まると `FieldError::Stopped` で入れない、`set_bytes` のバイト列が写されずに上流の正本になる。IO なし（同じプロセスの Origin を上流にする。本番の `field relay` は上流が QUIC の presence なので、写さないのは同じプロセスの中だけ。D18） |
-| host | `src/host.rs` | 9 | 複数の field、同名・別の持ち主、重複、中継を field と並べて置く、中継と field は同じ鍵に置けない、正しくない鍵（名前が空など）では作らない、持ち主が空の `#studio` を作れる |
-| protocol | `src/protocol.rs` | 2 | スキーマ（`schemas/field.kdl`）の名前が unison の運び方の名前（`Join` / `Set` / `Update`）と同じ、field の断りが `bad_request` / `stopped` に読み替わる |
+| host | `src/host.rs` | 10 | 複数の field、同名・別の持ち主、重複、中継を field と並べて置く、中継と field は同じ鍵に置けない、正しくない鍵（名前が空など）では作らない、持ち主が空の `#studio` を作れる、`all_fields` は field と中継を持ち主 → 名前の順で返す（手元の field が先頭） |
+| protocol | `src/protocol.rs` | 2 | スキーマ（`schemas/field.kdl`）の名前が unison の運び方の名前（`Join` / `Set` / `Update`）と `List` と同じ、field の断りが `bad_request` / `stopped` に読み替わる |
 | 常駐の計算 | `src/service.rs` | 12 | 本番と試験用ラベルの置き場（D37）、`club.chronista.field` の外のラベル・使えない文字・相対の置き場は断る、本番のラベルのまま置き場だけを差し替えるのは断る、試験用ラベルは本番のポートと本当の `HOME` を断る（本番のラベルは見ない）、`ProgramArguments` は退避した実行ファイルのフォアグラウンドの `up`（`-d` を付けない）、plist は `KeepAlive = { SuccessfulExit = false }` で文字をエスケープする、`launchctl print` は一段目だけを読む（入れ子の `state` / `pid` を拾わない）、退避は一時ファイルから rename（inode が変わる・0o755・一時ファイルが残らない・同じファイルなら写さない）、ログの最後の行。どの OS でも動く |
-| コマンド | `src/main.rs` | 9 | 引数なしの `field up` は `#studio` を `[::1]:7879` で、`up -d` / `--detach`・`ps`（既定 `#studio` @ `[::1]:7879`、旧い指定も通る）・`down`・`remove` / `rm` が読める、`--field` は何度でも（同じアドレスは断る）、旧い `--owner` / `--name` も通る（`--name` だけなら持ち主は空）、混ぜた指定・`--owner` だけ・鍵にならない指定は断る、`watch` / `set` / `relay` の既定、複数の field のときの `--set` と標準入力の形（D30、D31） |
-| 結合 | `tests/presence.rs` | 28 | 本物の QUIC。**手元の field**: 持ち主が空の `#studio` に Join・Set・中継が通り、`@mako#studio` とは別物。名前が空の `Join` は `no_such_field`。入る → 状態、Origin の変動が Slave に届く、Slave からの頼みが確定して他の Slave にも届く、何人もが入り混じって置き換えても全員が揃う、遅い利用者でも Slave は最新、QUIC の Slave を中継にする、出ていく、止まる、別々の field、断られる頼み、1 つの Slave から 3000 の頼みを一度に出しても全部確定する、feed を受け取らないクライアントは外される、入るのに失敗してもつながりが残らない。**QUIC の中継**（`Origin ──QUIC──▶ Relay ──QUIC──▶ Leaf`）: Origin の変動が Leaf に届く、Leaf の頼みが Origin で確定して中継・別の Leaf・直結の Slave に揃う、何人もが入り混じって置き換えても揃う、Leaf が出ていっても残りは動く、中継が止まるとその下流だけ外れる、Origin が止まると中継にも下流にも伝わり入れなくなる、3 段（`Origin → Relay 1 → Relay 2 → Leaf`）で上り下りが通る、上流の返事を待つ頼みがあってもほかの Leaf は入れて頼め、中継は空の要素名を上流へ運ばずに断り、中継を止めると返事待ちの頼みも終わる（`slow` にだけ返事をしない偽の上流で）。**値のバイト列**: 持ち主が置き換えた protobuf と JSON でないバイト列が、feed を通って直結の Slave にも中継を経た Leaf にもそのまま届き、`with_slot` + `decode_view` で読める。presence に buffa の形で届いた `Set` の値が、JSON に戻されずにそのまま正本になり、ほかの人にも feed でそのまま届く（`protocol` の `set` を JSON の往復に戻すと落ちることを確かめた）。`set(Value)` が作る詰めた JSON は、`Join` の応答と `Set` の頼み・応答（JSON の道）を通っても正本とバイト単位で同じ（JSON を整形して書く形に変えると落ちることを確かめた） |
-| 常駐 | `tests/daemon.rs`（Unix） | 3 | 本物の `field` コマンドを動かす。標準入力が `/dev/null`（すぐ閉じる）でも終わらず、QUIC で `#studio` に入って頼める、SIGTERM で「止める」と出して exit 0 で終わる。1 プロセスで `#studio` と `@mako#live` を動かし、`--set "<TARGET> …"` が指した field にだけ入る。`field relay` も SIGTERM で exit 0 |
+| コマンド | `src/main.rs` | 11 | 引数なしの `field up` は `#hq` を `[::1]:7879` で、`up -d` / `--detach`・`ps`（`--field` を省くと指定なし @ `[::1]:7879`、旧い指定・`--field` も通る）・`down`・`remove` / `rm` が読める、`--field` は何度でも（同じアドレスは断る）、旧い `--owner` / `--name` も通る（`--name` だけなら持ち主は空）、混ぜた指定・`--owner` だけ・鍵にならない指定は断る、`watch` / `set` / `relay` は省くと指定なし（一覧を聞く）、一覧から選ぶ（1 つならそれ、無い・複数なら一覧を添えて断る）、複数の field のときの `--set` と標準入力の形（D30、D31、D38〜D40） |
+| 結合 | `tests/presence.rs` | 34 | 本物の QUIC。**List**: 空・`#hq` 1 つ・field と中継の混在（持ち主 → 名前の順）を `FieldSlave::list` でも生の JSON（`{"fields":[{"owner":…,"name":…}]}`）でも確かめる、一覧の後に入っている人はいない、field でないサーバには `Network` で失敗してつながりを残さない、同じ presence で `List` → `Join` → `Set` → `List` → `Set` が通る（Lnx / Ladyland / DarkNight の入り方）。**手元の field**: 持ち主が空の `#studio` に Join・Set・中継が通り、`@mako#studio` とは別物。名前が空の `Join` は `no_such_field`。入る → 状態、Origin の変動が Slave に届く、Slave からの頼みが確定して他の Slave にも届く、何人もが入り混じって置き換えても全員が揃う、遅い利用者でも Slave は最新、QUIC の Slave を中継にする、出ていく、止まる、別々の field、断られる頼み、1 つの Slave から 3000 の頼みを一度に出しても全部確定する、feed を受け取らないクライアントは外される、入るのに失敗してもつながりが残らない。**QUIC の中継**（`Origin ──QUIC──▶ Relay ──QUIC──▶ Leaf`）: Origin の変動が Leaf に届く、Leaf の頼みが Origin で確定して中継・別の Leaf・直結の Slave に揃う、何人もが入り混じって置き換えても揃う、Leaf が出ていっても残りは動く、中継が止まるとその下流だけ外れる、Origin が止まると中継にも下流にも伝わり入れなくなる、3 段（`Origin → Relay 1 → Relay 2 → Leaf`）で上り下りが通る、上流の返事を待つ頼みがあってもほかの Leaf は入れて頼め、中継は空の要素名を上流へ運ばずに断り、中継を止めると返事待ちの頼みも終わる（`slow` にだけ返事をしない偽の上流で）。**値のバイト列**: 持ち主が置き換えた protobuf と JSON でないバイト列が、feed を通って直結の Slave にも中継を経た Leaf にもそのまま届き、`with_slot` + `decode_view` で読める。presence に buffa の形で届いた `Set` の値が、JSON に戻されずにそのまま正本になり、ほかの人にも feed でそのまま届く（`protocol` の `set` を JSON の往復に戻すと落ちることを確かめた）。`set(Value)` が作る詰めた JSON は、`Join` の応答と `Set` の頼み・応答（JSON の道）を通っても正本とバイト単位で同じ（JSON を整形して書く形に変えると落ちることを確かめた） |
+| 常駐 | `tests/daemon.rs`（Unix） | 6 | 本物の `field` コマンドを動かす。引数なしの `up` は `#hq` で、標準入力が `/dev/null`（すぐ閉じる）でも終わらず、QUIC で `#hq` に入って頼める、SIGTERM で「止める」と出して exit 0 で終わる。1 プロセスで `#studio` と `@mako#live` を動かし、`--set "<TARGET> …"` が指した field にだけ入る。`--field` なしの `field relay` が上流の `#hq` を中継し、SIGTERM で exit 0。`--field` なしの `set` / `watch` / `ps` が、ただ 1 つの `#hq` に入る・表示する。field が 2 つなら `set` / `watch` / `relay` は一覧を添えて断り、`--field` で選べば入れ、`ps` は 2 つとも順に表示する。誰も待ち受けていなければ `ps` は `stopped` で exit 0、`set` は「聞けない」で失敗する（3 秒で諦める） |
 | ライフサイクル | `tests/service.rs`（Unix） | 2 | 試験用ラベルで本番のポート・本当の `HOME` の `up -d` は断り、何も置かない（どの Unix でも）。**macOS**: 本物の launchd に、一意な試験用ラベル・一時ディレクトリ・空いているポートで `up -d` → QUIC で入って頼む → `ps`（running、要素 2 個）→ `down`（plist は外れ、実行ファイルとログは残り、入れない）→ `ps`（stopped でも exit 0）→ `down` をもう一度（冪等）→ `up -d` → `rm`（plist・実行ファイル・ログが消える）→ `remove` をもう一度（冪等）。panic しても Drop で `bootout` して置き場を消す。**ほかの OS**: `up -d` / `down` / `remove` / `rm` は断り、`ps` は `stopped` で exit 0 |
 
 同期のコアと中継そのものの振る舞い（前は `src/sync.rs` の 27 件と `src/relay.rs` の 7 件）は、club-unison の側で確かめる

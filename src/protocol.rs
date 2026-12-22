@@ -2,6 +2,7 @@
 //!
 //! 入った人 1 人につき、道が 2 本:
 //! - `presence`（入る人が開く）: `Join` で入り、`Set` で置き換えを頼む。
+//!   `List` で、この入口が置いている field の一覧を聞ける（入る前でも後でも。入ることは変えない）。
 //!   channel が閉じたら出ていく（操作としての「出ていく」は無い）
 //! - `feed`（field が開く）: 要素の変動を `Update` として書き続ける
 //!
@@ -51,6 +52,16 @@ pub const PROTOCOL_NAME: &str = "field";
 pub const NAMESPACE: &str = "club.chronista.field";
 pub const PRESENCE: &str = "presence";
 pub const FEED: &str = "feed";
+
+/// この入口が置いている field（と中継）の一覧を頼む。入っていてもいなくても答え、
+/// 入っていること（`Join`）は変えない。Join の前に、入る先の名前を知るために使う
+pub const LIST: &str = "List";
+
+/// `List` の応答: `{"fields": [{"owner": "", "name": "hq"}, …]}`（持ち主 → 名前の順）
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListReply {
+    pub fields: Vec<FieldKey>,
+}
 
 /// `Join` の中身
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -171,6 +182,15 @@ async fn serve_presence(
                     .send_response(message.id, &message.method, &reply)
                     .await
             }
+            // 入っているかどうかに関わらず答える（joined には触れない）
+            LIST => {
+                let reply = ListReply {
+                    fields: host.all_fields(),
+                };
+                channel
+                    .send_response(message.id, &message.method, &reply)
+                    .await
+            }
             other => {
                 tracing::warn!("知らない request: {other}");
                 channel
@@ -286,6 +306,7 @@ mod tests {
             format!("channel \"{FEED}\" from=\"server\""),
             format!("request \"{JOIN}\""),
             format!("request \"{SET}\""),
+            format!("request \"{LIST}\""),
             format!("event \"{UPDATE}\""),
         ] {
             assert!(FIELD_KDL.contains(&declared), "スキーマに無い: {declared}");
