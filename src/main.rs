@@ -21,6 +21,10 @@
 //!
 //! `watch` / `set` / `relay` のつなぐ先は、field でも中継でもよい（同じ受け答えをする）。
 //!
+//! 待ち受けは、認可が無ければ自分のマシンの中（loopback）だけ。`up` / `relay` に `--jwks <PATH>`
+//! （Chronista Hub の公開鍵）を渡すと、入る人に `join_token` を求め、外から届くアドレスでも待ち受けられる。
+//! 入る側（`watch` / `set` / `ps` と、`relay` の上流）は `--token <JWT>`（か環境変数 `CLUB_FIELD_JOIN_TOKEN`）で見せる。
+//!
 //! 値は JSON として読む。JSON として読めなければ文字列として扱う
 //! （`0.8` は数、`true` は真偽値、`calm` は文字列 `"calm"`）。
 //!
@@ -28,6 +32,7 @@
 //! （launchd などで常駐させたとき）。標準入力が閉じても（`< /dev/null`）終わらない。
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +41,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use field::auth::{AuthPolicy, JwksStore};
 use field::client::FieldSlave;
 use field::core::{FieldKey, FieldKeyError, Place};
 use field::host::Host;
@@ -50,6 +56,9 @@ const DEFAULT_ADDR: &str = "[::1]:7879";
 
 /// `--field` を省いたとき、つなぐ先に一覧を聞いて待つ長さ（誰も待ち受けていなければ、ここで諦める）
 const LIST_PATIENCE: Duration = Duration::from_secs(3);
+
+/// 認可のある入口で待ち受けたときの 1 行
+const AUTHORIZED: &str = "認可あり: 入るには join_token が要る";
 
 /// `up` で field を指さなかったときに動かすもの（手元の hq）。
 /// 入る側（`watch` / `set` / `relay` / `ps`）は既定を持たず、つなぐ先に一覧を聞く
@@ -72,9 +81,11 @@ enum Command {
         /// field が住む場所
         #[arg(long, value_enum, default_value_t = PlaceArg::Local)]
         place: PlaceArg,
-        /// 待ち受け先。認可がまだ無いので、自分のマシンの中（loopback）だけ
+        /// 待ち受け先。`--jwks` が無ければ、自分のマシンの中（loopback）だけ
         #[arg(long, default_value = DEFAULT_ADDR)]
         listen: SocketAddr,
+        #[command(flatten)]
+        jwks: JwksArg,
         /// 初めに置く要素（`<要素>=<値>`、何度でも）。
         /// field が複数なら `"<TARGET> <要素>=<値>"`
         #[arg(long = "set", value_name = "SLOT=VALUE")]
@@ -91,6 +102,8 @@ enum Command {
         /// つなぐ先
         #[arg(long, default_value = DEFAULT_ADDR)]
         connect: SocketAddr,
+        #[command(flatten)]
+        token: TokenArg,
     },
     /// 常駐を止めて（SIGTERM）、LaunchAgent を外す。退避した実行ファイルとログは残す（次の `up -d` がすぐ起きる）
     Down,
@@ -105,9 +118,14 @@ enum Command {
         #[arg(long, default_value = DEFAULT_ADDR)]
         connect: SocketAddr,
         /// 待ち受け先（例: `[::1]:7881`）。上流と同じマシンで動かすことが多いので、既定は置かない。
-        /// ポート 0 なら空いているポートを使う。認可がまだ無いので、loopback だけ
+        /// ポート 0 なら空いているポートを使う。`--jwks` が無ければ、loopback だけ
         #[arg(long)]
         listen: SocketAddr,
+        /// 下流に求める認可（上流に見せるのは `--token`）
+        #[command(flatten)]
+        jwks: JwksArg,
+        #[command(flatten)]
+        token: TokenArg,
     },
     /// 動いている field に入り、手元の Slave の変動を表示する（確かめ用）
     Watch {
@@ -116,6 +134,8 @@ enum Command {
         /// つなぐ先
         #[arg(long, default_value = DEFAULT_ADDR)]
         connect: SocketAddr,
+        #[command(flatten)]
+        token: TokenArg,
     },
     /// 動いている field に入り、要素の置き換えを頼む（確かめ用）
     Set {
@@ -124,11 +144,42 @@ enum Command {
         /// つなぐ先
         #[arg(long, default_value = DEFAULT_ADDR)]
         connect: SocketAddr,
+        #[command(flatten)]
+        token: TokenArg,
         /// 要素の名前
         slot: String,
         /// 値（JSON。読めなければ文字列）
         value: String,
     },
+}
+
+/// 待ち受ける側の認可（`up` / `relay`）
+#[derive(Args)]
+struct JwksArg {
+    /// Chronista Hub の公開鍵（JWK Set の JSON ファイル）。渡すと、入る人に join_token を求める。
+    /// 外から届くアドレスで待ち受けるには必須。読むのは起動のときだけ
+    #[arg(long, value_name = "PATH")]
+    jwks: Option<PathBuf>,
+}
+
+/// 入る側の入場券（`watch` / `set` / `ps` と、`relay` の上流）
+#[derive(Args)]
+struct TokenArg {
+    /// 認可のある入口に見せる join_token。引数はほかのプロセスから見えるので、環境変数で渡すほうがよい
+    #[arg(
+        long,
+        value_name = "JWT",
+        env = "CLUB_FIELD_JOIN_TOKEN",
+        hide_env_values = true
+    )]
+    token: Option<String>,
+}
+
+impl TokenArg {
+    /// 空（`CLUB_FIELD_JOIN_TOKEN=`）は、無いのと同じ
+    fn get(&self) -> Option<&str> {
+        self.token.as_deref().filter(|token| !token.is_empty())
+    }
 }
 
 /// つなぐ field 1 つ（`watch` / `set` / `relay` / `ps`）
@@ -272,38 +323,56 @@ async fn main() -> anyhow::Result<()> {
             target,
             place,
             listen,
+            jwks,
             initial,
             detach: false,
-        } => up(target.resolve()?, place.into(), listen, initial).await,
+        } => {
+            let auth = listen_policy(listen, jwks.jwks.as_deref())?;
+            up(target.resolve()?, place.into(), listen, auth, initial).await
+        }
         Command::Up {
             target,
             place,
             listen,
+            jwks,
             initial,
             detach: true,
-        } => daemon::up(target.resolve()?, place, listen, initial).await,
-        Command::Ps { target, connect } => daemon::ps(target.resolve()?, connect).await,
+        } => daemon::up(target.resolve()?, place, listen, jwks.jwks, initial).await,
+        Command::Ps {
+            target,
+            connect,
+            token,
+        } => daemon::ps(target.resolve()?, connect, token.get()).await,
         Command::Down => daemon::down(),
         Command::Remove => daemon::remove(),
         Command::Relay {
             target,
             connect,
             listen,
+            jwks,
+            token,
         } => {
-            ensure_loopback(listen)?;
-            relay(pick(target.resolve()?, connect).await?, connect, listen).await
+            let auth = listen_policy(listen, jwks.jwks.as_deref())?;
+            let key = pick(target.resolve()?, connect).await?;
+            relay(key, connect, token.get(), listen, auth).await
         }
-        Command::Watch { target, connect } => {
-            watch(pick(target.resolve()?, connect).await?, connect).await
+        Command::Watch {
+            target,
+            connect,
+            token,
+        } => {
+            let key = pick(target.resolve()?, connect).await?;
+            watch(key, connect, token.get()).await
         }
         Command::Set {
             target,
             connect,
+            token,
             slot,
             value,
         } => {
             let key = pick(target.resolve()?, connect).await?;
-            set(key, connect, slot, parse_value(&value)).await
+            set(key, connect, token.get(), slot, parse_value(&value)).await
         }
     }
 }
@@ -352,11 +421,23 @@ fn show(update: &SlotUpdate) -> String {
     format!("{} = {}（rev {}）", update.slot, update.value(), update.rev)
 }
 
-/// 待ち受け先は loopback だけ（認可がまだ無いので）
+/// 入口の決まりを決める: `--jwks` があれば読めることを確かめて認可を付け、無ければ loopback だけを許す
+fn listen_policy(listen: SocketAddr, jwks: Option<&Path>) -> anyhow::Result<AuthPolicy> {
+    match jwks {
+        Some(path) => Ok(AuthPolicy::Jwks(Arc::new(JwksStore::from_file(path)?))),
+        None => {
+            ensure_loopback(listen)?;
+            Ok(AuthPolicy::OpenLocal)
+        }
+    }
+}
+
+/// 認可が無いときの待ち受け先は loopback だけ
 fn ensure_loopback(listen: SocketAddr) -> anyhow::Result<()> {
     if !listen.ip().is_loopback() {
         bail!(
-            "{listen} は自分のマシンの外から届く。認可がまだ無いので、loopback（例: {DEFAULT_ADDR}）だけにしてある"
+            "{listen} は自分のマシンの外から届く。外から届くアドレスで待ち受けるには --jwks <PATH> で認可を有効にする\
+             （認可なしで待ち受けられるのは loopback だけ。例: {DEFAULT_ADDR}）"
         );
     }
     Ok(())
@@ -448,9 +529,9 @@ async fn up(
     keys: Vec<FieldKey>,
     place: Place,
     listen: SocketAddr,
+    auth: AuthPolicy,
     initial: Vec<String>,
 ) -> anyhow::Result<()> {
-    ensure_loopback(listen)?;
     let initial = initial
         .iter()
         .map(|pair| parse_initial(pair, &keys))
@@ -471,7 +552,8 @@ async fn up(
     for (index, slot, value) in initial {
         fields[index].set(slot, value).await?;
     }
-    let server = FieldServer::start(host, &listen.to_string())
+    let authorized = matches!(auth, AuthPolicy::Jwks(_));
+    let server = FieldServer::start_with_auth(host, &listen.to_string(), auth)
         .await
         .with_context(|| format!("{listen} で待ち受けられない"))?;
 
@@ -482,6 +564,9 @@ async fn up(
         names(&keys),
         server.local_addr()
     );
+    if authorized {
+        println!("{AUTHORIZED}");
+    }
     for (key, field) in keys.iter().zip(&fields) {
         let indent = label(key)
             .map(|label| format!("{label} "))
@@ -545,15 +630,21 @@ async fn put_line(keys: &[FieldKey], fields: &[FieldHandle], line: &str) {
     }
 }
 
-async fn relay(key: FieldKey, connect: SocketAddr, listen: SocketAddr) -> anyhow::Result<()> {
-    ensure_loopback(listen)?;
+async fn relay(
+    key: FieldKey,
+    connect: SocketAddr,
+    token: Option<&str>,
+    listen: SocketAddr,
+    auth: AuthPolicy,
+) -> anyhow::Result<()> {
     let mut shutdown = Shutdown::listen()?;
-    let slave = FieldSlave::join(connect, &key)
+    let slave = FieldSlave::join_with_token(connect, &key, token)
         .await
         .with_context(|| format!("{connect} の field {key} に入れない"))?;
     let host = Arc::new(Host::new());
     let relay = host.relay(slave)?;
-    let server = match FieldServer::start(host, &listen.to_string()).await {
+    let authorized = matches!(auth, AuthPolicy::Jwks(_));
+    let server = match FieldServer::start_with_auth(host, &listen.to_string(), auth).await {
         Ok(server) => server,
         Err(error) => {
             relay.stop().await;
@@ -568,6 +659,9 @@ async fn relay(key: FieldKey, connect: SocketAddr, listen: SocketAddr) -> anyhow
         info.life,
         server.local_addr()
     );
+    if authorized {
+        println!("{AUTHORIZED}");
+    }
     // 中継の手元の状態と、以後の変動（上流から届いたものも、下流の頼みで確定したものも）を表示する
     let changes = relay.observe();
     for (slot, state) in relay.snapshot().map(|s| s.slots).unwrap_or_default() {
@@ -597,9 +691,9 @@ async fn relay(key: FieldKey, connect: SocketAddr, listen: SocketAddr) -> anyhow
     Ok(())
 }
 
-async fn watch(key: FieldKey, connect: SocketAddr) -> anyhow::Result<()> {
+async fn watch(key: FieldKey, connect: SocketAddr, token: Option<&str>) -> anyhow::Result<()> {
     let mut shutdown = Shutdown::listen()?;
-    let mut slave = FieldSlave::join(connect, &key).await?;
+    let mut slave = FieldSlave::join_with_token(connect, &key, token).await?;
     let info = slave.info().clone();
     println!(
         "入った: {}（場所 {:?}、代 {}）",
@@ -633,8 +727,14 @@ async fn watch(key: FieldKey, connect: SocketAddr) -> anyhow::Result<()> {
     }
 }
 
-async fn set(key: FieldKey, connect: SocketAddr, slot: String, value: Value) -> anyhow::Result<()> {
-    let slave = FieldSlave::join(connect, &key).await?;
+async fn set(
+    key: FieldKey,
+    connect: SocketAddr,
+    token: Option<&str>,
+    slot: String,
+    value: Value,
+) -> anyhow::Result<()> {
+    let slave = FieldSlave::join_with_token(connect, &key, token).await?;
     let confirmed = slave.set(&slot, value).await;
     slave.leave().await;
     let confirmed = confirmed.context("置き換えられなかった")?;
@@ -749,6 +849,7 @@ mod tests {
             connect,
             slot,
             value,
+            ..
         } = parse(&["set", "light", "0.8"]).unwrap().command
         else {
             unreachable!()
@@ -829,7 +930,10 @@ mod tests {
             Command::Up { detach: false, .. }
         ));
 
-        let Command::Ps { target, connect } = parse(&["ps"]).unwrap().command else {
+        let Command::Ps {
+            target, connect, ..
+        } = parse(&["ps"]).unwrap().command
+        else {
             unreachable!()
         };
         assert_eq!(target.resolve().unwrap(), None);
@@ -853,6 +957,77 @@ mod tests {
         ));
         assert!(matches!(parse(&["rm"]).unwrap().command, Command::Remove));
         assert!(parse(&["down", "--field", "~studio"]).is_err());
+    }
+
+    #[test]
+    fn jwks_opens_addresses_outside_loopback() {
+        let outside = ["0.0.0.0:7879", "[::]:7879", "192.168.1.5:7879"].map(|a| a.parse().unwrap());
+        for listen in outside {
+            let refused = listen_policy(listen, None).unwrap_err().to_string();
+            assert!(
+                refused.contains("--jwks <PATH> で認可を有効にする"),
+                "{refused}"
+            );
+        }
+        assert!(matches!(
+            listen_policy(endpoint(), None).unwrap(),
+            AuthPolicy::OpenLocal
+        ));
+
+        let file =
+            std::env::temp_dir().join(format!("field-main-jwks-{}.json", std::process::id()));
+        // RFC 8037 A.2 の公開鍵
+        let jwks = r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#;
+        std::fs::write(&file, jwks).unwrap();
+        for listen in outside.into_iter().chain([endpoint()]) {
+            assert!(matches!(
+                listen_policy(listen, Some(&file)).unwrap(),
+                AuthPolicy::Jwks(_)
+            ));
+        }
+        // 読めない JWKS では、loopback でも待ち受けない（認可なしに落ちない）
+        std::fs::write(&file, r#"{"keys":[]}"#).unwrap();
+        assert!(listen_policy(endpoint(), Some(&file)).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(listen_policy(endpoint(), Some(&file)).is_err());
+    }
+
+    #[test]
+    fn jwks_and_token_arguments_parse() {
+        for args in [
+            &["up", "--jwks", "hub.json"][..],
+            &["up", "-d", "--jwks", "hub.json"],
+            &["relay", "--listen", "[::1]:0", "--jwks", "hub.json"],
+        ] {
+            let (Command::Up { jwks, .. } | Command::Relay { jwks, .. }) =
+                parse(args).unwrap().command
+            else {
+                unreachable!()
+            };
+            assert_eq!(jwks.jwks.as_deref(), Some(Path::new("hub.json")));
+        }
+        for args in [
+            &["watch", "--token", "a.b.c"][..],
+            &["set", "--token", "a.b.c", "light", "1"],
+            &["ps", "--token", "a.b.c"],
+            &["relay", "--listen", "[::1]:0", "--token", "a.b.c"],
+        ] {
+            let (Command::Watch { token, .. }
+            | Command::Set { token, .. }
+            | Command::Ps { token, .. }
+            | Command::Relay { token, .. }) = parse(args).unwrap().command
+            else {
+                unreachable!()
+            };
+            assert_eq!(token.get(), Some("a.b.c"));
+        }
+        let empty = TokenArg {
+            token: Some(String::new()),
+        };
+        assert_eq!(empty.get(), None);
+        // 入る側は待ち受けないので --jwks は無く、up は入らないので --token は無い
+        assert!(parse(&["watch", "--jwks", "hub.json"]).is_err());
+        assert!(parse(&["up", "--token", "a.b.c"]).is_err());
     }
 
     #[test]

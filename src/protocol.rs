@@ -21,6 +21,12 @@
 //!
 //! 待ち受けるのは、[`Host`] に置いてあるもの（field そのもの、または中継）。
 //! 中継（[`RelayHandle`](crate::relay::RelayHandle)）に入る人にも、同じ道で同じ受け答えをする。
+//!
+//! 入ってよいか（`join_token`）と役は [`AuthPolicy`] が `Join` で決め、`Set` のたびに役が要素を許すかを見る。
+//! 中継は上流へ自分の資格で入っているので、上流からは下流の役が見えない。だから中継の入口でも必ず見る
+//! （モデル `docs/model/auth.qnt` の `naiveRelay` が、見ないと破れることを示す）。
+//! `List` は入る前の案内なので、認可のある入口でも誰にでも答える（要素の中身は含まない）。
+//!
 //! presence は 1 本ごとに別のタスクで応対する。中継が、ある人の頼みで上流の返事を待っていても、
 //! ほかの人の `Join` / `Set` は待たされない。1 本の presence の中では、頼みを届いた順に 1 つずつ運ぶ
 //! （1 人の頼みの順番を保つ）。
@@ -34,6 +40,7 @@ use unison::network::context::ConnectionContext;
 use unison::network::server::ServerHandle;
 use unison::network::{MessageType, NetworkError, ProtocolMessage, UnisonChannel};
 
+use crate::auth::{AuthPolicy, Role};
 use crate::core::{FieldError, FieldKey, FieldSnapshot};
 use crate::host::{Host, Hosted};
 use crate::relay::RelayPresence;
@@ -64,10 +71,24 @@ pub struct ListReply {
 }
 
 /// `Join` の中身
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct JoinRequest {
     pub owner: String,
     pub name: String,
+    /// Hub が署名した入場券。無ければ JSON にも現れない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_token: Option<String>,
+}
+
+/// 入場券の中身は出さない（ログに残ると、期限まで使い回せる）
+impl std::fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("owner", &self.owner)
+            .field("name", &self.name)
+            .field("join_token", &self.join_token.as_ref().map(|_| "…"))
+            .finish()
+    }
 }
 
 /// `Join` の応答。入れたら状態、入れなかったら理由
@@ -84,15 +105,26 @@ pub struct FieldServer {
 }
 
 impl FieldServer {
-    /// 待ち受けを始める
+    /// 認可なしで待ち受けを始める（手元の開発用。入った人は全員が演者）
     pub async fn start(host: Arc<Host>, listen: &str) -> anyhow::Result<Self> {
+        Self::start_with_auth(host, listen, AuthPolicy::OpenLocal).await
+    }
+
+    /// 入場の決まりを付けて、待ち受けを始める
+    pub async fn start_with_auth(
+        host: Arc<Host>,
+        listen: &str,
+        auth: AuthPolicy,
+    ) -> anyhow::Result<Self> {
         let server =
             ProtocolServer::with_identity(PROTOCOL_NAME, env!("CARGO_PKG_VERSION"), NAMESPACE);
         server.enable_discovery(FIELD_KDL).await?;
         server
             .register_channel(PRESENCE, move |ctx, stream| {
-                let host = host.clone();
-                async move { serve_presence(host, ctx, Arc::new(UnisonChannel::new(stream))).await }
+                let (host, auth) = (host.clone(), auth.clone());
+                async move {
+                    serve_presence(host, auth, ctx, Arc::new(UnisonChannel::new(stream))).await
+                }
             })
             .await;
         let handle = Arc::new(server).listener(listen).spawn().await?;
@@ -116,6 +148,8 @@ impl FieldServer {
 struct Joined {
     /// 入った先（置き換えの頼みの行き先）
     door: Hosted,
+    /// 入るときに確かめた役（何を置き換えられるか）
+    role: Role,
     /// 変動を feed へ書く係。これを止める = 入っていることを手放す = 出ていく
     forwarder: tokio::task::JoinHandle<()>,
 }
@@ -138,6 +172,7 @@ impl FeedSource for Visit {
 /// presence 1 本ぶんの応対
 async fn serve_presence(
     host: Arc<Host>,
+    auth: AuthPolicy,
     ctx: Arc<ConnectionContext>,
     channel: Arc<UnisonChannel>,
 ) -> Result<(), NetworkError> {
@@ -157,7 +192,7 @@ async fn serve_presence(
                         error: "already_joined".into(),
                     }
                 } else {
-                    match join(&host, &ctx, &channel, &message).await {
+                    match join(&host, &auth, &ctx, &channel, &message).await {
                         Ok((snapshot, entered)) => {
                             joined = Some(entered);
                             JoinReply::Joined(snapshot)
@@ -173,7 +208,7 @@ async fn serve_presence(
             }
             SET => {
                 let reply = match &joined {
-                    Some(joined) => set(&joined.door, &message).await,
+                    Some(joined) => set(joined, &message).await,
                     None => SetReply::Refused {
                         error: "not_joined".into(),
                     },
@@ -216,6 +251,7 @@ async fn serve_presence(
 /// 入る: field（または中継）に入り、feed を開き、変動を書く係を立てる
 async fn join(
     host: &Host,
+    auth: &AuthPolicy,
     ctx: &ConnectionContext,
     channel: &Arc<UnisonChannel>,
     message: &ProtocolMessage,
@@ -226,6 +262,13 @@ async fn join(
         .and_then(|value| serde_json::from_value(value).ok())
         .ok_or("bad_request")?;
     let key = FieldKey::new(request.owner, request.name);
+    // 入る先を引く前に確かめる。理由はこちらのログにだけ残す（key は確かめる前の値なので {:?} で囲む）
+    let role = auth
+        .admit(&key, request.join_token.as_deref())
+        .map_err(|reason| {
+            tracing::warn!("入場を断った（{:?}）: {reason}", key.canonical());
+            "unauthorized"
+        })?;
     let door = host.find(&key).ok_or("no_such_field")?;
     let (snapshot, visit) = match &door {
         Hosted::Field(field) => {
@@ -248,13 +291,20 @@ async fn join(
     // field（中継なら、中継か上流）が止まったとき、または feed に書けなくなったときは、
     // 書く係が presence も閉じて終わる（feed を失ったまま入っている人は残らない）
     let forwarder = spawn_feed(visit, feed, channel.clone());
-    Ok((snapshot, Joined { door, forwarder }))
+    Ok((
+        snapshot,
+        Joined {
+            door,
+            role,
+            forwarder,
+        },
+    ))
 }
 
 /// 置き換えを頼まれた: field で確定し（中継なら上流へ運び）、確定した変動を返す。
-/// 空の要素名は、field に渡す前に（中継なら上流へ運ぶ前に）断る。
+/// 空の要素名と、役が許さない要素は、field に渡す前に（中継なら上流へ運ぶ前に）断る。
 /// 頼まれた値（[`SetRequest`] の `payload`）は、JSON に戻さず、バイト列のまま渡す
-async fn set(door: &Hosted, message: &ProtocolMessage) -> SetReply {
+async fn set(joined: &Joined, message: &ProtocolMessage) -> SetReply {
     let request = match parse_set_request(message) {
         Ok(request) => request,
         Err(reason) => {
@@ -263,7 +313,12 @@ async fn set(door: &Hosted, message: &ProtocolMessage) -> SetReply {
             };
         }
     };
-    let confirmed = match door {
+    if !joined.role.can_set(&request.slot) {
+        return SetReply::Refused {
+            error: "forbidden".into(),
+        };
+    }
+    let confirmed = match &joined.door {
         Hosted::Field(field) => field
             .set_bytes(request.slot, request.payload)
             .await
@@ -311,6 +366,23 @@ mod tests {
         ] {
             assert!(FIELD_KDL.contains(&declared), "スキーマに無い: {declared}");
         }
+    }
+
+    #[test]
+    fn join_request_without_a_token_keeps_its_json() {
+        let mut request = JoinRequest {
+            owner: "mako".into(),
+            name: "hq".into(),
+            join_token: None,
+        };
+        let json = serde_json::json!({ "owner": "mako", "name": "hq" });
+        assert_eq!(serde_json::to_value(&request).unwrap(), json);
+        let read: JoinRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(read.join_token, None);
+
+        // トークンは、デバッグの表示に出ない
+        request.join_token = Some("secret".into());
+        assert!(!format!("{request:?}").contains("secret"));
     }
 
     #[test]

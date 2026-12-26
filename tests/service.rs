@@ -14,6 +14,9 @@ use tokio::process::Command;
 
 use field::service::{HOME_ENV, LABEL_ENV};
 
+#[cfg(target_os = "macos")]
+mod common;
+
 /// 試験用の置き場とラベル。Drop で launchd から降ろし、置き場を消す
 struct Sandbox {
     label: String,
@@ -48,6 +51,7 @@ impl Sandbox {
             .args(args)
             .env(LABEL_ENV, &self.label)
             .env(HOME_ENV, &self.home)
+            .env_remove("CLUB_FIELD_JOIN_TOKEN")
             .stdin(std::process::Stdio::null())
             .output()
             .await
@@ -270,4 +274,79 @@ async fn up_detached_ps_down_up_remove() {
     // remove も冪等
     let out = sandbox.field(&["remove"]).await;
     assert!(out.status.success(), "{}", text(&out));
+}
+
+/// 認可あり: `join_token` が手元に無くても、起きたことを確かめて返る
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn up_detached_with_jwks_on_a_wildcard_address() {
+    let issuer = common::Issuer::new("k1");
+    let sandbox = Sandbox::new("jwks");
+    let jwks = sandbox.home.join("hub jwks.json");
+    std::fs::write(&jwks, issuer.jwks()).unwrap();
+    let port = sandbox.addr.port();
+    let listen = format!("[::]:{port}");
+    // 常駐には、余計な部分を除いた絶対パスで渡る
+    let detour = sandbox.home.join("./hub jwks.json");
+    let up = [
+        "up",
+        "-d",
+        "--listen",
+        &listen,
+        "--jwks",
+        detour.to_str().unwrap(),
+    ];
+
+    // 前からポートを持っている別の field を、起きたと見誤らない
+    let mut other = Command::new(env!("CARGO_BIN_EXE_field"))
+        .args(&up[..1])
+        .args(&up[2..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let connect = format!("[::1]:{port}");
+    let running = "field: running（認可あり — 状態を見るには --token が要る） — ~hq";
+    for _ in 0..50 {
+        let out = sandbox.field(&["ps", "--connect", &connect]).await;
+        if stdout(&out).contains(running) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let out = sandbox.field(&up).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(!sandbox.is_loaded() && !sandbox.plist().exists());
+    other.kill().await.unwrap();
+
+    let out = sandbox.field(&up).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        stdout(&out).contains("常駐した: ~hq（認可あり、"),
+        "{}",
+        text(&out)
+    );
+    let plist = std::fs::read_to_string(sandbox.plist()).unwrap();
+    assert!(
+        plist.contains(&format!("<string>{}</string>", jwks.display())),
+        "{plist}"
+    );
+
+    let out = sandbox.field(&["ps", "--connect", &connect]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(stdout(&out).contains(running), "{}", text(&out));
+    let token = issuer.admit("~hq", "audience", "usr_alice");
+    let out = sandbox
+        .field(&["ps", "--connect", &connect, "--token", &token])
+        .await;
+    assert!(
+        stdout(&out).contains("field: running — ~hq（"),
+        "{}",
+        text(&out)
+    );
+
+    let out = sandbox.field(&["remove"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!sandbox.is_loaded());
 }

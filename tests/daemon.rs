@@ -16,6 +16,9 @@ use tokio::process::{Child, ChildStdout, Command};
 use field::client::FieldSlave;
 use field::core::FieldKey;
 
+mod common;
+use common::Issuer;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 async fn within<T>(what: &str, work: impl Future<Output = T>) -> T {
@@ -79,6 +82,30 @@ impl Daemon {
     }
 }
 
+const TOKEN_ENV: &str = "CLUB_FIELD_JOIN_TOKEN";
+
+/// 一時ファイルの JWKS。Drop で消す
+struct JwksFile(std::path::PathBuf);
+
+impl JwksFile {
+    fn write(name: &str, issuer: &Issuer) -> Self {
+        let file = format!("field-daemon-{name}-{}.json", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        std::fs::write(&path, issuer.jwks()).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for JwksFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn studio() -> FieldKey {
     FieldKey::parse("~studio").unwrap()
 }
@@ -93,6 +120,7 @@ async fn run(args: &[&str]) -> std::process::Output {
         &format!("field {args:?}"),
         Command::new(env!("CARGO_BIN_EXE_field"))
             .args(args)
+            .env_remove(TOKEN_ENV)
             .stdin(Stdio::null())
             .output(),
     )
@@ -327,4 +355,121 @@ async fn nothing_listening_is_stopped_for_ps_and_an_error_for_set() {
         "{}",
         text(&out)
     );
+}
+
+#[tokio::test]
+async fn outside_addresses_need_a_readable_jwks() {
+    for args in [
+        vec!["up", "--listen", "0.0.0.0:0"],
+        vec!["up", "-d", "--listen", "[::]:17879"],
+        vec!["relay", "--listen", "0.0.0.0:0"],
+    ] {
+        let out = run(&args).await;
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--jwks <PATH> で認可を有効にする"),
+            "{args:?}: {}",
+            text(&out)
+        );
+    }
+    let out = run(&["up", "--listen", "0.0.0.0:0", "--jwks", "/nonexistent.json"]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("JWKS を読めない: /nonexistent.json"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[tokio::test]
+async fn guarded_up_and_relay_take_tokens() {
+    let issuer = Issuer::new("k1");
+    let jwks = JwksFile::write("guarded", &issuer);
+    let performer = issuer.admit("~hq", "performer", "usr_mako");
+    let audience = issuer.admit("~hq", "audience", "usr_alice");
+    // `--jwks` があれば、外から届くアドレスで待ち受けられる
+    let up = Daemon::spawn(&["up", "--listen", "0.0.0.0:0", "--jwks", jwks.path()]).await;
+    assert!(up.addr.ip().is_unspecified());
+    let connect = format!("127.0.0.1:{}", up.addr.port());
+
+    // ps: トークンが無くても stopped とは言わない
+    let out = run(&["ps", "--connect", &connect]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    let expected =
+        format!("field: running（認可あり — 状態を見るには --token が要る） — ~hq（{connect}）");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&expected),
+        "{}",
+        text(&out)
+    );
+    let out = run(&["ps", "--connect", &connect, "--token", &audience]).await;
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("field: running — ~hq（"),
+        "{}",
+        text(&out)
+    );
+
+    // loopback でない先は、確かめられないので stopped とは言わない（192.0.2.1 は文書用のアドレス）
+    let out = run(&["ps", "--connect", "192.0.2.1:7879"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+    let ps = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(ps.contains("field: 分からない"), "{}", text(&out));
+    assert!(!ps.contains("stopped"), "{}", text(&out));
+
+    // set: 無ければ断られ、環境変数でも引数でも渡せる
+    let out = run(&["set", "--connect", &connect, "light", "1"]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unauthorized"),
+        "{}",
+        text(&out)
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_field"))
+        .args(["set", "--connect", &connect, "light", "1"])
+        .env(TOKEN_ENV, &performer)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+
+    // relay: 上流には --token、下流には --jwks
+    let relay = Daemon::spawn(&[
+        "relay",
+        "--connect",
+        &connect,
+        "--token",
+        &performer,
+        "--listen",
+        "[::1]:0",
+        "--jwks",
+        jwks.path(),
+    ])
+    .await;
+    let through = relay.addr.to_string();
+    let set = async |slot: &str| {
+        run(&[
+            "set",
+            "--connect",
+            &through,
+            "--token",
+            &audience,
+            slot,
+            "1",
+        ])
+        .await
+    };
+    let out = set("presence.usr_alice.avatar").await;
+    assert!(out.status.success(), "{}", text(&out));
+    let out = set("light").await;
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("forbidden"),
+        "{}",
+        text(&out)
+    );
+
+    for daemon in [relay, up] {
+        let (status, _) = daemon.terminate().await;
+        assert!(status.success(), "exit 0 で終わらない: {status:?}");
+    }
 }
