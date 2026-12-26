@@ -10,9 +10,10 @@
 //! - `field remove`（`rm`）`down` に加えて、退避した実行ファイルとログも消す
 //!
 //! field は `--field <TARGET>` で指す。`<TARGET>` は正規のアドレス
-//! `#<name>`（手元の field。持ち主は空）か `@<owner>#<name>`。
+//! `~<name>`（手元の field。持ち主は空）か `@<owner>~<name>`。
+//! シェルでは引用符で囲む（`--field '~studio'`。囲まないと、シェルが `~studio` をホームディレクトリとして開こうとする）。
 //! 旧い `--owner <owner> --name <name>` も使える（`--owner` を省くと手元の field）。
-//! 引数なしの `field up` は、`#hq` を `[::1]:7879` で動かす（どの field を開くかの正本はここ）。
+//! 引数なしの `field up` は、`~hq` を `[::1]:7879` で動かす（どの field を開くかの正本はここ）。
 //!
 //! `watch` / `set` / `relay` / `ps` は field の名前を持たない。`--field` を省くと、つなぐ先に
 //! 一覧（presence の `List`）を聞いて、1 つならそれに入る（`ps` は全部を表示する）。
@@ -36,7 +37,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use field::client::FieldSlave;
-use field::core::{FieldKey, Place};
+use field::core::{FieldKey, FieldKeyError, Place};
 use field::host::Host;
 use field::protocol::FieldServer;
 use field::runtime::FieldHandle;
@@ -52,7 +53,7 @@ const LIST_PATIENCE: Duration = Duration::from_secs(3);
 
 /// `up` で field を指さなかったときに動かすもの（手元の hq）。
 /// 入る側（`watch` / `set` / `relay` / `ps`）は既定を持たず、つなぐ先に一覧を聞く
-const DEFAULT_FIELD: &str = "#hq";
+const DEFAULT_FIELD: &str = "~hq";
 
 #[derive(Parser)]
 #[command(name = "field", version, about = "Chronista Club の field を動かす")]
@@ -133,13 +134,13 @@ enum Command {
 /// つなぐ field 1 つ（`watch` / `set` / `relay` / `ps`）
 #[derive(Args)]
 struct Target {
-    /// field（`#<name>` か `@<owner>#<name>`）。省くと、つなぐ先に一覧を聞いて決める
+    /// field（`~<name>` か `@<owner>~<name>`。シェルでは `'~studio'` のように引用符で囲む）。省くと、つなぐ先に一覧を聞いて決める
     #[arg(long = "field", value_name = "TARGET", conflicts_with_all = ["owner", "name"])]
     field: Option<FieldKey>,
     /// 持ち主（旧い指定。`--name` と組む）
     #[arg(long, requires = "name")]
     owner: Option<String>,
-    /// field の名前（旧い指定。`--owner` を省くと手元の field `#<name>`）
+    /// field の名前（旧い指定。`--owner` を省くと手元の field `~<name>`）
     #[arg(long)]
     name: Option<String>,
 }
@@ -187,13 +188,13 @@ fn choose(connect: SocketAddr, fields: Vec<FieldKey>) -> anyhow::Result<FieldKey
 /// 動かす field（`up`）。`--field` は何度でも（1 つのプロセスで複数の field を動かす）
 #[derive(Args)]
 struct UpTarget {
-    /// 動かす field（`#<name>` か `@<owner>#<name>`、何度でも）。省くと `#hq`
+    /// 動かす field（`~<name>` か `@<owner>~<name>`、何度でも。シェルでは `'~studio'` のように引用符で囲む）。省くと `~hq`
     #[arg(long = "field", value_name = "TARGET", conflicts_with_all = ["owner", "name"])]
     fields: Vec<FieldKey>,
     /// 持ち主（旧い指定。`--name` と組む）
     #[arg(long, requires = "name")]
     owner: Option<String>,
-    /// field の名前（持ち主の中で一意。旧い指定。`--owner` を省くと手元の field `#<name>`）
+    /// field の名前（持ち主の中で一意。旧い指定。`--owner` を省くと手元の field `~<name>`）
     #[arg(long)]
     name: Option<String>,
 }
@@ -390,25 +391,33 @@ fn parse_initial(pair: &str, keys: &[FieldKey]) -> anyhow::Result<(usize, String
 ///
 /// - 頭の語がアドレスとして読めれば `<TARGET>`。動かしていない field なら断る（field が 1 つでも）。
 ///   1 つのときに付けた `<TARGET>` を、要素の名前と取り違えないため
-/// - 読めなければ `<TARGET>` は無い。field が 1 つならその field、複数なら断る
+/// - `#` か `@` で始まり `#` を含む語（旧い記法、Room のアドレス）は、field の形を案内して断る。
+///   旧い記法のままのスクリプトが、`#studio` という要素を黙って作ってしまわないため
+/// - ほかの読めない語なら `<TARGET>` は無い。field が 1 つならその field、複数なら断る
 fn split_target<'a>(text: &'a str, keys: &[FieldKey]) -> anyhow::Result<(usize, &'a str)> {
     let head = text.split_once(char::is_whitespace);
-    if let Some((target, rest)) = head
-        && let Ok(key) = FieldKey::parse(target)
-    {
-        let index = keys
-            .iter()
-            .position(|known| *known == key)
-            .with_context(|| format!("{key} は動かしていない"))?;
-        return Ok((index, rest.trim_start()));
+    if let Some((target, rest)) = head {
+        match FieldKey::parse(target) {
+            Ok(key) => {
+                let index = keys
+                    .iter()
+                    .position(|known| *known == key)
+                    .with_context(|| format!("{key} は動かしていない"))?;
+                return Ok((index, rest.trim_start()));
+            }
+            Err(error @ FieldKeyError::RoomHash) if target.starts_with(['#', '@']) => {
+                return Err(error).with_context(|| format!("{target} は field のアドレスではない"));
+            }
+            Err(_) => {}
+        }
     }
     match (keys.len(), head) {
         (1, _) => Ok((0, text)),
         (_, Some((target, _))) => {
-            bail!("{target} は field のアドレス（#<name> / @<owner>#<name>）ではない")
+            bail!("{target} は field のアドレス（~<name> / @<owner>~<name>）ではない")
         }
         (_, None) => {
-            bail!("field が複数のときは、頭に <TARGET>（#<name> / @<owner>#<name>）が要る")
+            bail!("field が複数のときは、頭に <TARGET>（~<name> / @<owner>~<name>）が要る")
         }
     }
 }
@@ -421,7 +430,7 @@ fn parse_line(line: &str, keys: &[FieldKey]) -> anyhow::Result<Option<(usize, St
         return Ok(None);
     }
     let (index, rest) = split_target(line, keys)
-        .context("`<要素> <値>`（field が複数なら `<TARGET> <要素> <値>`）の形で入力する（例: #studio light 0.8）")?;
+        .context("`<要素> <値>`（field が複数なら `<TARGET> <要素> <値>`）の形で入力する（例: ~studio light 0.8）")?;
     let (slot, value) = rest
         .split_once(char::is_whitespace)
         .context("`<要素> <値>` の形で入力する（例: light 0.8）")?;
@@ -664,7 +673,7 @@ mod tests {
         let Command::Up { target, listen, .. } = parse(&["up"]).unwrap().command else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), [key("#hq")]);
+        assert_eq!(target.resolve().unwrap(), [key("~hq")]);
         assert_eq!(listen, "[::1]:7879".parse::<SocketAddr>().unwrap());
     }
 
@@ -674,43 +683,43 @@ mod tests {
             up_keys(&[
                 "up",
                 "--field",
-                "#studio",
+                "~studio",
                 "--field",
-                "@anycreative#anycreative-hq"
+                "@anycreative~anycreative-hq"
             ])
             .unwrap(),
-            [key("#studio"), key("@anycreative#anycreative-hq")]
+            [key("~studio"), key("@anycreative~anycreative-hq")]
         );
-        assert!(up_keys(&["up", "--field", "#studio", "--field", "#studio"]).is_err());
+        assert!(up_keys(&["up", "--field", "~studio", "--field", "~studio"]).is_err());
     }
 
     #[test]
     fn legacy_owner_and_name_still_work() {
         assert_eq!(
             up_keys(&["up", "--owner", "mako", "--name", "studio"]).unwrap(),
-            [key("@mako#studio")]
+            [key("@mako~studio")]
         );
         assert_eq!(
             watch_key(&["watch", "--owner", "mako", "--name", "studio"]).unwrap(),
-            Some(key("@mako#studio"))
+            Some(key("@mako~studio"))
         );
-        // `--name` だけなら手元の field（`#<name>`）
+        // `--name` だけなら手元の field（`~<name>`）
         assert_eq!(
             up_keys(&["up", "--name", "studio"]).unwrap(),
-            [key("#studio")]
+            [key("~studio")]
         );
         assert_eq!(
             watch_key(&["watch", "--name", "live"]).unwrap(),
-            Some(key("#live"))
+            Some(key("~live"))
         );
     }
 
     #[test]
     fn ambiguous_targets_are_refused() {
         // `--field` と旧い指定は混ぜられない
-        assert!(parse(&["up", "--field", "#studio", "--name", "studio"]).is_err());
-        assert!(parse(&["up", "--field", "#studio", "--owner", "mako", "--name", "x"]).is_err());
-        assert!(parse(&["watch", "--field", "#studio", "--owner", "mako"]).is_err());
+        assert!(parse(&["up", "--field", "~studio", "--name", "studio"]).is_err());
+        assert!(parse(&["up", "--field", "~studio", "--owner", "mako", "--name", "x"]).is_err());
+        assert!(parse(&["watch", "--field", "~studio", "--owner", "mako"]).is_err());
         // `--owner` だけでは field を指せない
         assert!(parse(&["up", "--owner", "mako"]).is_err());
         assert!(parse(&["set", "--owner", "mako", "light", "1"]).is_err());
@@ -718,7 +727,17 @@ mod tests {
         assert!(up_keys(&["up", "--name", ""]).is_err());
         assert!(up_keys(&["up", "--owner", "@mako", "--name", "studio"]).is_err());
         assert!(parse(&["up", "--field", "studio"]).is_err());
-        assert!(parse(&["watch", "--field", "@mako#"]).is_err());
+        assert!(parse(&["watch", "--field", "@mako~"]).is_err());
+        // `#` は Room の記号。field の形を案内して断る
+        for old in ["#hq", "@mako#studio"] {
+            let refused = parse(&["watch", "--field", old]).err().unwrap().to_string();
+            assert!(refused.contains("`#` は Room の記号"), "{refused}");
+        }
+        // 全角のチルダは `~` として読む
+        assert_eq!(
+            watch_key(&["watch", "--field", "@mako〜studio"]).unwrap(),
+            Some(key("@mako~studio"))
+        );
     }
 
     #[test]
@@ -739,13 +758,13 @@ mod tests {
         assert_eq!((slot.as_str(), value.as_str()), ("light", "0.8"));
         let Command::Relay {
             target, connect, ..
-        } = parse(&["relay", "--field", "@mako#studio", "--listen", "[::1]:0"])
+        } = parse(&["relay", "--field", "@mako~studio", "--listen", "[::1]:0"])
             .unwrap()
             .command
         else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), Some(key("@mako#studio")));
+        assert_eq!(target.resolve().unwrap(), Some(key("@mako~studio")));
         assert_eq!(connect, "[::1]:7879".parse::<SocketAddr>().unwrap());
         let Command::Relay { target, .. } =
             parse(&["relay", "--listen", "[::1]:0"]).unwrap().command
@@ -761,10 +780,10 @@ mod tests {
 
     #[test]
     fn choose_one_field_from_the_list() {
-        assert_eq!(choose(endpoint(), vec![key("#hq")]).unwrap(), key("#hq"));
+        assert_eq!(choose(endpoint(), vec![key("~hq")]).unwrap(), key("~hq"));
         assert_eq!(
-            choose(endpoint(), vec![key("@mako#live")]).unwrap(),
-            key("@mako#live")
+            choose(endpoint(), vec![key("@mako~live")]).unwrap(),
+            key("@mako~live")
         );
     }
 
@@ -775,11 +794,11 @@ mod tests {
             none.contains("[::1]:7879 に動いている field が無い"),
             "{none}"
         );
-        let many = choose(endpoint(), vec![key("#hq"), key("@mako#live")])
+        let many = choose(endpoint(), vec![key("~hq"), key("@mako~live")])
             .unwrap_err()
             .to_string();
         assert!(
-            many.contains("[::1]:7879 には複数の field が動いている（#hq, @mako#live）"),
+            many.contains("[::1]:7879 には複数の field が動いている（~hq, @mako~live）"),
             "{many}"
         );
         assert!(many.contains("--field <TARGET> で選んでください"), "{many}");
@@ -797,10 +816,10 @@ mod tests {
             unreachable!()
         };
         assert!(detach);
-        assert_eq!(target.resolve().unwrap(), [key("#hq")]);
+        assert_eq!(target.resolve().unwrap(), [key("~hq")]);
         assert_eq!(listen, "[::1]:7879".parse::<SocketAddr>().unwrap());
         assert!(matches!(
-            parse(&["up", "--detach", "--field", "@mako#live"])
+            parse(&["up", "--detach", "--field", "@mako~live"])
                 .unwrap()
                 .command,
             Command::Up { detach: true, .. }
@@ -821,11 +840,11 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), Some(key("@mako#studio")));
-        let Command::Ps { target, .. } = parse(&["ps", "--field", "#hq"]).unwrap().command else {
+        assert_eq!(target.resolve().unwrap(), Some(key("@mako~studio")));
+        let Command::Ps { target, .. } = parse(&["ps", "--field", "~hq"]).unwrap().command else {
             unreachable!()
         };
-        assert_eq!(target.resolve().unwrap(), Some(key("#hq")));
+        assert_eq!(target.resolve().unwrap(), Some(key("~hq")));
 
         assert!(matches!(parse(&["down"]).unwrap().command, Command::Down));
         assert!(matches!(
@@ -833,12 +852,12 @@ mod tests {
             Command::Remove
         ));
         assert!(matches!(parse(&["rm"]).unwrap().command, Command::Remove));
-        assert!(parse(&["down", "--field", "#studio"]).is_err());
+        assert!(parse(&["down", "--field", "~studio"]).is_err());
     }
 
     #[test]
     fn initial_set_for_one_field() {
-        let keys = [key("#studio")];
+        let keys = [key("~studio")];
         assert_eq!(
             parse_initial("light=0.8", &keys).unwrap(),
             (0, "light".into(), serde_json::json!(0.8))
@@ -847,26 +866,26 @@ mod tests {
         assert!(parse_initial("light", &keys).is_err());
         // 1 つのときも `<TARGET>` を付けてよい。要素の名前と取り違えない
         assert_eq!(
-            parse_initial("#studio light=0.8", &keys).unwrap(),
+            parse_initial("~studio light=0.8", &keys).unwrap(),
             (0, "light".into(), serde_json::json!(0.8))
         );
-        assert!(parse_initial("@mako#live camera=wide", &keys).is_err());
+        assert!(parse_initial("@mako~live camera=wide", &keys).is_err());
     }
 
     #[test]
     fn initial_set_for_many_fields_names_the_target() {
-        let keys = [key("#studio"), key("@mako#live")];
+        let keys = [key("~studio"), key("@mako~live")];
         assert_eq!(
-            parse_initial("@mako#live camera=wide", &keys).unwrap(),
+            parse_initial("@mako~live camera=wide", &keys).unwrap(),
             (1, "camera".into(), serde_json::json!("wide"))
         );
         assert!(parse_initial("light=0.8", &keys).is_err());
-        assert!(parse_initial("#other light=0.8", &keys).is_err());
+        assert!(parse_initial("~other light=0.8", &keys).is_err());
     }
 
     #[test]
     fn stdin_line_for_one_and_many_fields() {
-        let one = [key("#studio")];
+        let one = [key("~studio")];
         assert_eq!(
             parse_line("light 0.8", &one).unwrap(),
             Some((0, "light".into(), serde_json::json!(0.8)))
@@ -875,24 +894,35 @@ mod tests {
         assert!(parse_line("light", &one).is_err());
         // 1 つのときも `<TARGET>` を付けてよい。動かしていない field なら断る
         assert_eq!(
-            parse_line("#studio light 0.8", &one).unwrap(),
+            parse_line("~studio light 0.8", &one).unwrap(),
             Some((0, "light".into(), serde_json::json!(0.8)))
         );
-        assert!(parse_line("@waki#studio light 0.8", &one).is_err());
+        assert!(parse_line("@waki~studio light 0.8", &one).is_err());
+        // 旧い記法（`#`）の `<TARGET>` も、要素の名前と取り違えずに案内して断る
+        for old in ["#studio light 0.8", "@mako#live light 0.8"] {
+            let refused = format!("{:#}", parse_line(old, &one).unwrap_err());
+            assert!(refused.contains("`#` は Room の記号"), "{refused}");
+        }
+        assert!(parse_initial("#studio light=0.8", &one).is_err());
+        // `#` や `~` が途中にあるだけの語は、要素の名前
+        assert_eq!(
+            parse_line("cue#1 go", &one).unwrap(),
+            Some((0, "cue#1".into(), serde_json::json!("go")))
+        );
         // アドレスとして読めない頭の語は、要素の名前（前と同じ）
         assert_eq!(
             parse_line("mood calm night", &one).unwrap(),
             Some((0, "mood".into(), serde_json::json!("calm night")))
         );
 
-        let many = [key("#studio"), key("@mako#live")];
+        let many = [key("~studio"), key("@mako~live")];
         assert_eq!(
-            parse_line("#studio light calm", &many).unwrap(),
+            parse_line("~studio light calm", &many).unwrap(),
             Some((0, "light".into(), serde_json::json!("calm")))
         );
         assert!(parse_line("light 0.8", &many).is_err());
-        assert!(parse_line("#studio light", &many).is_err());
-        assert!(parse_line("@waki#studio light 1", &many).is_err());
+        assert!(parse_line("~studio light", &many).is_err());
+        assert!(parse_line("@waki~studio light 1", &many).is_err());
         assert!(parse_line("studio light 1", &many).is_err());
     }
 }

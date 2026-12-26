@@ -7,6 +7,8 @@
   U1「手元に持つ」の持ち方の 1 つで、field の振る舞いは変えない。設計の D33〜D37）
   入口が置いている field の一覧（presence の `List`）と、手元で開く field を `#hq` にする決め事を足した
   （2026-12-22。下の「手元で開く field と、入る先の決め方」、設計の D38〜D40）
+  アドレスの記号を `#` から `~` に改めた（2026-12-26。`~<name>` / `@<owner>~<name>`。下の「アドレス」、設計の D29）。
+  これより前の日付の記録と裁定の原文にある `#hq` などは、当時の記法のまま残す
 - モデル: [`docs/model/field.qnt`](../model/field.qnt)
 - 経緯と原文: creo `chronista-club` / `mem_1ChEoNp4mDRD85MRbVj698`（U1）、
   `mem_1CiGQ2N7oEWaxU7eZrnL54`（手元で開く field の正本と `List`）、
@@ -71,16 +73,31 @@ field は、鍵を 1 つの文字列にしたアドレスで指す。
 
 | 形 | 例 | 鍵 |
 |---|---|---|
-| `@<owner>#<name>` | `@mako#studio`、`@anycreative#anycreative-hq` | 持ち主 `<owner>`、名前 `<name>` |
-| `#<name>` | `#studio` | 持ち主は空（`""`）、名前 `<name>`。手元の field（持ち主を省いた形） |
+| `@<owner>~<name>` | `@mako~studio`、`@anycreative~anycreative-hq` | 持ち主 `<owner>`、名前 `<name>` |
+| `~<name>` | `~studio` | 持ち主は空（`""`）、名前 `<name>`。手元の field（持ち主を省いた形） |
 
-- `@local` のような予約語は無い。手元の field は、持ち主を省いた `#<name>` で書く
-- 次のものはアドレスではない（読まない）: 空、`#` が無い（`studio`、`@local`）、`#` が 2 つ以上、名前が空（`#`、`@mako#`）、
-  `@` の後の持ち主が空（`@#studio`）、持ち主の前に `@` が無い（`mako#studio`）、空白が入っている（前後も含む）、
-  持ち主や名前に余分な `@` がある（`@@mako#studio`、`@ma@ko#studio`、`@mako#st@udio`、`#st@udio`）
+- `@local` のような予約語は無い。手元の field は、持ち主を省いた `~<name>` で書く
+- 次のものはアドレスではない（読まない）: 空、`~` が無い（`studio`、`@local`）、`~` が 2 つ以上（全角も数える）、名前が空（`~`、`@mako~`）、
+  `@` の後の持ち主が空（`@~studio`）、持ち主の前に `@` が無い（`mako~studio`）、空白が入っている（前後も含む）、
+  持ち主や名前に余分な `@` がある（`@@mako~studio`、`@ma@ko~studio`、`@mako~st@udio`、`~st@udio`）
+- 全角のチルダ `〜`（U+301C）と `～`（U+FF5E）は `~` として読む（日本語入力のまま打っても届くように）。書き出すときはいつも半角
+- `#` が入っているもの（`#hq`、`@mako#hq`、`~st#udio`）は、ほかの誤りより先に
+  「`#` は Room の記号。field は `~<name>` か `@<owner>~<name>` の形で」と案内して断る（空と空白だけは先に見る）
 - 名前が空の field は作れない。持ち主が空なのは、手元の field として作れる
-- アドレスを書き出すときは、持ち主が空なら `#<name>`、それ以外は `@<owner>#<name>`（正規の形）
-- Ladyland の `ClubFieldTarget` と同じ文法（ただし Ladyland は前後の空白を落としてから読む）
+- アドレスを書き出すときは、持ち主が空なら `~<name>`、それ以外は `@<owner>~<name>`（正規の形）
+- `Join` / `List` の中身は持ち主と名前を別々に運ぶので、記号を改めても変わらない
+
+なぜ `~` か（mako の裁定、2026-12-26、`mem_1CiPkjSqK3g1rKMcNpmMw1`）:
+
+| 何 | アドレス | 正本 |
+|---|---|---|
+| Room（永続チャット） | `@<handle>#<slug>` | Chronista Hub |
+| Field（空間の会場） | `@<handle>~<slug>`（手元の省略形は `~<name>`） | この spec |
+
+- `#` は Chronista Hub の Room の記号になった。1 文字見れば Room か field かが分かるよう、field は別の記号にする
+- `~` は URL の非予約文字なので、`https://hub.chronista.club/@chronista~party20270707` が、エスケープなしでそのまま
+  正規の URL になり、field ごとの OGP も付けられる（`#` だと、後ろがフラグメントになってサーバに届かない）
+- シェルでは `'~studio'` のように引用符で囲む（囲まないと、シェルがホームディレクトリの展開として扱う）
 
 ### 手元で開く field と、入る先の決め方
 
@@ -89,7 +106,7 @@ mako の裁定（2026-12-22、`mem_1CiGQ2N7oEWaxU7eZrnL54`）:「#studio <- #hq�
 
 | 何 | 正本 | 内容 |
 |---|---|---|
-| 手元でどの field を開くか | club-field の `field up` だけ | 引数なしの `field up` / `field up -d`（VP Chain `field:up`）は `#hq` を開く |
+| 手元でどの field を開くか | club-field の `field up` だけ | 引数なしの `field up` / `field up -d`（VP Chain `field:up`）は `~hq` を開く |
 | 公開・招待・ロビー | Chronista Hub だけ | この spec の対象外 |
 | 入る先 | 入口の一覧（presence の `List`） | 入る側（Lnx / Ladyland / DarkNight、`field watch` / `set` / `relay` / `ps`）は field の名前を持たない。`Join` の前に `List` を聞いて決める |
 

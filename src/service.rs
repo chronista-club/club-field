@@ -652,15 +652,15 @@ mod tests {
     #[test]
     fn program_arguments_run_the_retired_binary_in_the_foreground() {
         let keys = [
-            FieldKey::parse("#studio").unwrap(),
-            FieldKey::parse("@mako#live").unwrap(),
+            FieldKey::parse("~studio").unwrap(),
+            FieldKey::parse("@mako~live").unwrap(),
         ];
         let args = program_arguments(
             Path::new("/Users/mako/.local/share/club-field/bin/field"),
             addr("[::1]:7879"),
             "local",
             &keys,
-            &["#studio light=0.8".to_string()],
+            &["~studio light=0.8".to_string()],
         );
         assert_eq!(
             args,
@@ -672,11 +672,11 @@ mod tests {
                 "--place",
                 "local",
                 "--field",
-                "#studio",
+                "~studio",
                 "--field",
-                "@mako#live",
+                "@mako~live",
                 "--set",
-                "#studio light=0.8",
+                "~studio light=0.8",
             ]
         );
         assert!(!args.iter().any(|arg| arg == "-d" || arg == "--detach"));

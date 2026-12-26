@@ -40,7 +40,7 @@ impl Host {
     }
 
     /// 持つ: field を作って動かし始める。鍵が正しくない（名前が空など）なら作らない。
-    /// 持ち主が空の鍵は、手元の field（`#<name>`）として作れる
+    /// 持ち主が空の鍵は、手元の field（`~<name>`）として作れる
     pub fn create(&self, key: FieldKey, place: Place, life: u64) -> Result<FieldHandle, HostError> {
         let field = match Field::try_new(key.clone(), place, life) {
             Ok(field) => field,
@@ -208,6 +208,17 @@ mod tests {
                 ..
             })
         ));
+        for (name, error) in [
+            ("a#b", FieldKeyError::RoomHash),
+            ("a~b", FieldKeyError::ExtraTilde),
+            ("a～b", FieldKeyError::ExtraTilde),
+        ] {
+            let key = FieldKey::new("mako", name);
+            assert_eq!(
+                host.create(key.clone(), Place::Local, 1).err(),
+                Some(HostError::InvalidKey { key, error })
+            );
+        }
         // 作られなかったものは置かれない
         assert!(host.fields_of("mako").is_empty());
         assert!(host.fields_of("").is_empty());
@@ -216,7 +227,7 @@ mod tests {
     #[tokio::test]
     async fn create_local_shorthand() {
         let host = Host::new();
-        let studio = FieldKey::parse("#studio").unwrap();
+        let studio = FieldKey::parse("~studio").unwrap();
         host.create(studio.clone(), Place::Local, 1).unwrap();
         assert_eq!(host.fields_of(""), [FieldKey::new("", "studio")]);
         assert!(host.get(&studio).is_some());
@@ -262,7 +273,7 @@ mod tests {
         let host = Host::new();
         assert!(host.all_fields().is_empty());
         host.create(waki_studio(), Place::Cloud, 1).unwrap();
-        host.create(FieldKey::parse("#hq").unwrap(), Place::Local, 1)
+        host.create(FieldKey::parse("~hq").unwrap(), Place::Local, 1)
             .unwrap();
         let origin = Origin::new(1);
         host.add_relay(relay_of(&origin, &mako_studio())).unwrap();

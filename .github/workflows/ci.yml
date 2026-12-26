@@ -67,4 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+      # quint が evaluator を GitHub から取るとき、未認証の API 制限（60 回/時）で落ちないようにする
       - run: docs/model/check.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

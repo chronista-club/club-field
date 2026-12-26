@@ -30,8 +30,8 @@ use crate::sync::{self, Origin, SlotState, SlotUpdate, Subscription};
 
 /// field を指す鍵。持ち主の中で名前は一意
 ///
-/// 正規のアドレスは `@<owner>#<name>`（例: `@mako#studio`）。
-/// 持ち主を省いた `#<name>`（例: `#studio`）は手元の field で、`owner` は空（`""`）。
+/// 正規のアドレスは `@<owner>~<name>`（例: `@mako~studio`）。
+/// 持ち主を省いた `~<name>`（例: `~studio`）は手元の field で、`owner` は空（`""`）。
 /// `@local` のような予約語は無い。文法は [`FieldKey::parse`]。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FieldKey {
@@ -39,22 +39,27 @@ pub struct FieldKey {
     pub name: String,
 }
 
-/// アドレス（`#<name>` / `@<owner>#<name>`）として読めない、または鍵として正しくない
+/// 全角のチルダ（`〜` U+301C、`～` U+FF5E）。日本語入力のまま打たれたものを `~` として読む
+const FULLWIDTH_TILDES: [char; 2] = ['\u{301C}', '\u{FF5E}'];
+
+/// アドレス（`~<name>` / `@<owner>~<name>`）として読めない、または鍵として正しくない
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FieldKeyError {
     #[error("アドレスが空")]
     Empty,
     #[error("アドレスに空白が入っている")]
     Whitespace,
-    #[error("`#` が無い（`#<name>` か `@<owner>#<name>` の形で）")]
-    MissingHash,
-    #[error("`#` が 2 つ以上ある")]
-    ExtraHash,
+    #[error("`#` は Room の記号。field は `~<name>` か `@<owner>~<name>` の形で")]
+    RoomHash,
+    #[error("`~` が無い（`~<name>` か `@<owner>~<name>` の形で）")]
+    MissingTilde,
+    #[error("`~` が 2 つ以上ある")]
+    ExtraTilde,
     #[error("名前が空")]
     EmptyName,
     #[error("`@` の後の持ち主が空")]
     EmptyOwner,
-    #[error("持ち主の前に `@` が無い（`@<owner>#<name>` の形で）")]
+    #[error("持ち主の前に `@` が無い（`@<owner>~<name>` の形で）")]
     MissingAt,
     #[error("持ち主か名前に `@` が入っている")]
     ExtraAt,
@@ -68,10 +73,12 @@ impl FieldKey {
         }
     }
 
-    /// アドレスを読む: `@<owner>#<name>` → `{ owner, name }`、`#<name>` → `{ owner: "", name }`。
+    /// アドレスを読む: `@<owner>~<name>` → `{ owner, name }`、`~<name>` → `{ owner: "", name }`。
     ///
-    /// 空・空白入り（前後も含む）・`#` が無い / 2 つ以上・名前が空・`@` の後が空・
-    /// 先頭の `@` が無い持ち主・持ち主や名前に余分な `@` は、どれも読まない
+    /// 全角のチルダ（`〜` / `～`）は `~` として読む。`#` は Room（`@<handle>#<slug>`）の記号なので、
+    /// 入っていれば [`FieldKeyError::RoomHash`] で field の形を案内する。
+    /// 空・空白入り（前後も含む）・`~` が無い / 2 つ以上・名前が空・`@` の後が空・
+    /// 先頭の `@` が無い持ち主・持ち主や名前に余分な `@` も、どれも読まない
     pub fn parse(text: &str) -> Result<Self, FieldKeyError> {
         if text.is_empty() {
             return Err(FieldKeyError::Empty);
@@ -79,7 +86,14 @@ impl FieldKey {
         if text.chars().any(char::is_whitespace) {
             return Err(FieldKeyError::Whitespace);
         }
-        let (owner, name) = text.split_once('#').ok_or(FieldKeyError::MissingHash)?;
+        if text.contains('#') {
+            return Err(FieldKeyError::RoomHash);
+        }
+        let text = text.replace(FULLWIDTH_TILDES, "~");
+        let (owner, name) = text.split_once('~').ok_or(FieldKeyError::MissingTilde)?;
+        if name.contains('~') {
+            return Err(FieldKeyError::ExtraTilde);
+        }
         let owner = match owner.strip_prefix('@') {
             Some("") => return Err(FieldKeyError::EmptyOwner),
             Some(owner) => owner,
@@ -91,20 +105,22 @@ impl FieldKey {
         Ok(key)
     }
 
-    /// 鍵として正しいか: 名前が空でなく、持ち主にも名前にも `#` / `@` / 空白が無い。
-    /// 持ち主が空なのは、手元の field（`#<name>`）として正しい。
+    /// 鍵として正しいか: 名前が空でなく、持ち主にも名前にも空白 / `#` / `~`（全角も）/ `@` が無い。
+    /// 持ち主が空なのは、手元の field（`~<name>`）として正しい。
     /// 正しい鍵は、[`FieldKey::canonical`] を [`FieldKey::parse`] で読むと元に戻る
     pub fn check(&self) -> Result<(), FieldKeyError> {
-        for part in [&self.owner, &self.name] {
-            if part.chars().any(char::is_whitespace) {
-                return Err(FieldKeyError::Whitespace);
-            }
-            if part.contains('#') {
-                return Err(FieldKeyError::ExtraHash);
-            }
-            if part.contains('@') {
-                return Err(FieldKeyError::ExtraAt);
-            }
+        let has = |bad: fn(char) -> bool| self.owner.contains(bad) || self.name.contains(bad);
+        if has(char::is_whitespace) {
+            return Err(FieldKeyError::Whitespace);
+        }
+        if has(|c| c == '#') {
+            return Err(FieldKeyError::RoomHash);
+        }
+        if has(|c| c == '~' || FULLWIDTH_TILDES.contains(&c)) {
+            return Err(FieldKeyError::ExtraTilde);
+        }
+        if has(|c| c == '@') {
+            return Err(FieldKeyError::ExtraAt);
         }
         if self.name.is_empty() {
             return Err(FieldKeyError::EmptyName);
@@ -112,7 +128,7 @@ impl FieldKey {
         Ok(())
     }
 
-    /// 正規のアドレス: 持ち主が空なら `#<name>`、それ以外は `@<owner>#<name>`
+    /// 正規のアドレス: 持ち主が空なら `~<name>`、それ以外は `@<owner>~<name>`
     pub fn canonical(&self) -> String {
         self.to_string()
     }
@@ -129,9 +145,9 @@ impl std::str::FromStr for FieldKey {
 impl std::fmt::Display for FieldKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.owner.is_empty() {
-            write!(f, "#{}", self.name)
+            write!(f, "~{}", self.name)
         } else {
-            write!(f, "@{}#{}", self.owner, self.name)
+            write!(f, "@{}~{}", self.owner, self.name)
         }
     }
 }
@@ -410,25 +426,25 @@ mod tests {
     const V1: VisitorId = VisitorId(1);
     const V2: VisitorId = VisitorId(2);
 
-    // ── アドレス（`#<name>` / `@<owner>#<name>`） ────────────────
+    // ── アドレス（`~<name>` / `@<owner>~<name>`） ────────────────
 
     #[test]
     fn parse_owned_address() {
-        let key = FieldKey::parse("@anycreative#anycreative-hq").unwrap();
+        let key = FieldKey::parse("@anycreative~anycreative-hq").unwrap();
         assert_eq!(key, FieldKey::new("anycreative", "anycreative-hq"));
-        assert_eq!(key.canonical(), "@anycreative#anycreative-hq");
+        assert_eq!(key.canonical(), "@anycreative~anycreative-hq");
         assert_eq!(
-            "@mako#studio".parse::<FieldKey>(),
+            "@mako~studio".parse::<FieldKey>(),
             Ok(FieldKey::new("mako", "studio"))
         );
     }
 
     #[test]
     fn parse_local_shorthand() {
-        let key = FieldKey::parse("#studio").unwrap();
+        let key = FieldKey::parse("~studio").unwrap();
         assert_eq!(key, FieldKey::new("", "studio"));
-        assert_eq!(key.canonical(), "#studio");
-        assert_eq!(key.to_string(), "#studio");
+        assert_eq!(key.canonical(), "~studio");
+        assert_eq!(key.to_string(), "~studio");
     }
 
     #[test]
@@ -436,34 +452,92 @@ mod tests {
         use FieldKeyError::*;
         let cases = [
             ("", Empty),
-            ("studio", MissingHash),
-            ("@local", MissingHash),
-            ("@mako", MissingHash),
-            ("@a#b#c", ExtraHash),
-            ("##studio", ExtraHash),
-            ("#", EmptyName),
-            ("@mako#", EmptyName),
-            ("@#foo", EmptyOwner),
-            ("@#", EmptyOwner),
-            ("mako#studio", MissingAt),
-            ("anycreative#studio", MissingAt),
-            (" #studio", Whitespace),
-            ("#studio ", Whitespace),
-            ("  #studio \n", Whitespace),
-            ("@any creative#hq", Whitespace),
-            ("@anycreative#hq room", Whitespace),
-            ("#stu\tdio", Whitespace),
-            ("@@mako#studio", ExtraAt),
-            ("@@anycreative#hq", ExtraAt),
-            ("@ma@ko#studio", ExtraAt),
-            ("@mako#st@udio", ExtraAt),
-            ("#st@udio", ExtraAt),
-            ("#@studio", ExtraAt),
+            ("studio", MissingTilde),
+            ("@local", MissingTilde),
+            ("@mako", MissingTilde),
+            ("@a~b~c", ExtraTilde),
+            ("~~studio", ExtraTilde),
+            ("@~a~b", ExtraTilde),
+            ("mako~a~b", ExtraTilde),
+            // 全角のチルダも `~` として数える
+            ("~~hq", ExtraTilde),
+            ("~〜hq", ExtraTilde),
+            ("〜～hq", ExtraTilde),
+            ("〜〜hq", ExtraTilde),
+            ("@mako~a～b", ExtraTilde),
+            ("〜", EmptyName),
+            ("@～hq", EmptyOwner),
+            ("mako〜hq", MissingAt),
+            ("~", EmptyName),
+            ("@mako~", EmptyName),
+            ("@~foo", EmptyOwner),
+            ("@~", EmptyOwner),
+            ("mako~studio", MissingAt),
+            ("anycreative~studio", MissingAt),
+            (" ~studio", Whitespace),
+            ("~studio ", Whitespace),
+            ("  ~studio \n", Whitespace),
+            ("@any creative~hq", Whitespace),
+            ("@anycreative~hq room", Whitespace),
+            ("~stu\tdio", Whitespace),
+            ("@@mako~studio", ExtraAt),
+            ("@@anycreative~hq", ExtraAt),
+            ("@ma@ko~studio", ExtraAt),
+            ("@mako~st@udio", ExtraAt),
+            ("~st@udio", ExtraAt),
+            ("~@studio", ExtraAt),
         ];
         for (text, error) in cases {
             assert_eq!(FieldKey::parse(text), Err(error), "{text:?}");
             assert_eq!(text.parse::<FieldKey>(), Err(error), "{text:?}");
         }
+    }
+
+    #[test]
+    fn parse_normalizes_fullwidth_tildes() {
+        // U+301C（〜）と U+FF5E（～）は半角 `~` として読み、書き出すときは半角になる
+        for text in ["\u{301C}hq", "\u{FF5E}hq"] {
+            let key = FieldKey::parse(text).unwrap();
+            assert_eq!(key, FieldKey::new("", "hq"), "{text:?}");
+            assert_eq!(key.canonical(), "~hq");
+        }
+        for text in [
+            "@chronista\u{301C}party20270707",
+            "@chronista\u{FF5E}party20270707",
+        ] {
+            let key = FieldKey::parse(text).unwrap();
+            assert_eq!(key, FieldKey::new("chronista", "party20270707"), "{text:?}");
+            assert_eq!(key.canonical(), "@chronista~party20270707");
+        }
+    }
+
+    #[test]
+    fn parse_refuses_room_addresses() {
+        // `#` は Room の記号。ほかの誤りより先に案内する（空と空白だけは先に断る）
+        for text in [
+            "#",
+            "#hq",
+            "@mako#hq",
+            "mako#hq",
+            "~st#udio",
+            "@mako~st#udio",
+            "@ma#ko~studio",
+            "#a#b",
+            "@@mako#hq",
+            "~~a#b",
+            "〜a#b",
+        ] {
+            assert_eq!(
+                FieldKey::parse(text),
+                Err(FieldKeyError::RoomHash),
+                "{text:?}"
+            );
+        }
+        assert_eq!(FieldKey::parse(" #hq"), Err(FieldKeyError::Whitespace));
+        assert_eq!(
+            FieldKeyError::RoomHash.to_string(),
+            "`#` は Room の記号。field は `~<name>` か `@<owner>~<name>` の形で"
+        );
     }
 
     #[test]
@@ -485,7 +559,20 @@ mod tests {
         assert_eq!(FieldKey::new("mako", "").check(), Err(EmptyName));
         assert_eq!(FieldKey::new("", "").check(), Err(EmptyName));
         assert_eq!(FieldKey::new("@mako", "studio").check(), Err(ExtraAt));
-        assert_eq!(FieldKey::new("mako", "a#b").check(), Err(ExtraHash));
+        assert_eq!(FieldKey::new("mako", "a#b").check(), Err(RoomHash));
+        assert_eq!(FieldKey::new("ma#ko", "a").check(), Err(RoomHash));
+        for tilde in ['~', '\u{301C}', '\u{FF5E}'] {
+            assert_eq!(
+                FieldKey::new("mako", format!("a{tilde}b")).check(),
+                Err(ExtraTilde)
+            );
+            assert_eq!(
+                FieldKey::new(format!("ma{tilde}ko"), "studio").check(),
+                Err(ExtraTilde)
+            );
+        }
+        // `#` の案内は、もう片方にあるほかの誤りより先（parse と同じ順）
+        assert_eq!(FieldKey::new("@mako", "a#b").check(), Err(RoomHash));
         assert_eq!(FieldKey::new("ma ko", "studio").check(), Err(Whitespace));
     }
 
@@ -496,9 +583,9 @@ mod tests {
             Field::try_new(key.clone(), Place::Local, 1),
             Err(FieldError::InvalidKey { key: k, error: FieldKeyError::EmptyName }) if k == key
         ));
-        // 持ち主が空なのは手元の field（`#studio`）として作れる
+        // 持ち主が空なのは手元の field（`~studio`）として作れる
         let local = Field::try_new(FieldKey::new("", "studio"), Place::Local, 1).unwrap();
-        assert_eq!(local.key().canonical(), "#studio");
+        assert_eq!(local.key().canonical(), "~studio");
     }
 
     #[test]

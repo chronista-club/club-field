@@ -201,14 +201,14 @@ async fn up_detached_ps_down_up_remove() {
 
     let sandbox = Sandbox::new("life");
     let listen = sandbox.addr.to_string();
-    let hq = FieldKey::parse("#hq").unwrap();
+    let hq = FieldKey::parse("~hq").unwrap();
 
     // up -d: 常駐して、入れるのを確かめてから exit 0 で返る
     let out = sandbox
         .field(&["up", "-d", "--listen", &listen, "--set", "light=0.8"])
         .await;
     assert!(out.status.success(), "{}", text(&out));
-    assert!(stdout(&out).contains("常駐した: #hq"), "{}", text(&out));
+    assert!(stdout(&out).contains("常駐した: ~hq"), "{}", text(&out));
     assert!(sandbox.bin().is_file());
     assert!(sandbox.plist().is_file());
     assert!(sandbox.is_loaded());
@@ -216,18 +216,18 @@ async fn up_detached_ps_down_up_remove() {
     // 常駐した field に QUIC で入れて、頼みも通る
     let slave = FieldSlave::join(sandbox.addr, &hq)
         .await
-        .expect("常駐した #hq に入れない");
+        .expect("常駐した ~hq に入れない");
     assert_eq!(slave.get("light").map(|s| s.value()), Some(json!(0.8)));
     let confirmed = slave.set("camera", json!("wide")).await.unwrap();
     assert_eq!(confirmed.value(), json!("wide"));
     slave.leave().await;
 
-    // ps: running（`--field` なしでも、一覧を聞いて #hq を表示する）
+    // ps: running（`--field` なしでも、一覧を聞いて ~hq を表示する）
     let out = sandbox.field(&["ps", "--connect", &listen]).await;
     assert!(out.status.success(), "{}", text(&out));
     let ps = stdout(&out);
     assert!(ps.contains("launchd: running"), "{}", text(&out));
-    assert!(ps.contains("field: running — #hq"), "{}", text(&out));
+    assert!(ps.contains("field: running — ~hq"), "{}", text(&out));
     assert!(ps.contains("要素 2 個"), "{}", text(&out));
 
     // down: 止まり、plist は外れ、実行ファイルとログは残る
