@@ -153,9 +153,17 @@ async fn print_field(key: &FieldKey, connect: SocketAddr, token: Option<&str>) {
                 info.life
             );
         }
-        Ok(Err(JoinError::Refused(reason))) if reason == "unauthorized" => println!(
-            "field: running（認可あり — 状態を見るには --token が要る） — {key}（{connect}）"
-        ),
+        Ok(Err(JoinError::Refused(reason))) if reason == "unauthorized" => {
+            // 認可は field を引く前に断るので、置いてあるかどうかは一覧で確かめる
+            match tokio::time::timeout(JOIN_PATIENCE, FieldSlave::list(connect)).await {
+                Ok(Ok(keys)) if !keys.contains(key) => {
+                    println!("field: stopped — {connect} に {key} は無い")
+                }
+                _ => println!(
+                    "field: running（認可あり — 状態を見るには --token が要る） — {key}（{connect}）"
+                ),
+            }
+        }
         Ok(Err(error)) => println!("field: stopped — {connect} の {key} に入れない（{error}）"),
         Err(_) => println!("field: stopped — {connect} から返事が無い"),
     }
@@ -255,6 +263,10 @@ mod mac {
         match started.await {
             Ok((seen, pid)) => {
                 println!("常駐した: {first}（{seen}、待ち受け {listen}、pid {pid}）");
+                let connect = connect_addr(listen);
+                if connect.ip().is_loopback() {
+                    println!("様子を見る: field ps --connect '{connect}'");
+                }
                 println!(
                     "LaunchAgent: {}（{}）",
                     paths.label(),

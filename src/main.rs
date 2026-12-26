@@ -60,6 +60,9 @@ const LIST_PATIENCE: Duration = Duration::from_secs(3);
 /// 認可のある入口で待ち受けたときの 1 行
 const AUTHORIZED: &str = "認可あり: 入るには join_token が要る";
 
+/// `up` / `relay` が変動を表示する 1 行の長さの上限（文字）
+const LOG_LINE_CHARS: usize = 300;
+
 /// `up` で field を指さなかったときに動かすもの（手元の hq）。
 /// 入る側（`watch` / `set` / `relay` / `ps`）は既定を持たず、つなぐ先に一覧を聞く
 const DEFAULT_FIELD: &str = "~hq";
@@ -418,7 +421,28 @@ fn parse_value(text: &str) -> Value {
 }
 
 fn show(update: &SlotUpdate) -> String {
-    format!("{} = {}（rev {}）", update.slot, update.value(), update.rev)
+    show_slot(&update.slot, &update.value(), update.rev)
+}
+
+/// 要素 1 つの表示。名前は入った人（観客も）が決めるので、改行や端末の制御文字はそのまま出さない
+fn show_slot(slot: &str, value: &Value, rev: u64) -> String {
+    let mut name = String::new();
+    for c in slot.chars() {
+        if c.is_control() {
+            name.extend(c.escape_default());
+        } else {
+            name.push(c);
+        }
+    }
+    format!("{name} = {value}（rev {rev}）")
+}
+
+/// 常駐のログに残る 1 行は、長さを抑える
+fn shorten(line: String) -> String {
+    match line.char_indices().nth(LOG_LINE_CHARS) {
+        Some((end, _)) => format!("{}…（{} バイト）", &line[..end], line.len()),
+        None => line,
+    }
 }
 
 /// 入口の決まりを決める: `--jwks` があれば読めることを確かめて認可を付け、無ければ loopback だけを許す
@@ -446,10 +470,10 @@ fn ensure_loopback(listen: SocketAddr) -> anyhow::Result<()> {
 /// 変動を表示し続ける。配り手が止まったら終わる。`label` があれば行の頭に付ける（field が複数のとき）
 async fn print_changes(mut changes: Subscription, label: Option<String>) {
     while let Some(updates) = changes.next().await {
-        for update in &updates {
+        for line in updates.iter().map(show).map(shorten) {
             match &label {
-                Some(label) => println!("{label} {}", show(update)),
-                None => println!("{}", show(update)),
+                Some(label) => println!("{label} {line}"),
+                None => println!("{line}"),
             }
         }
     }
@@ -578,7 +602,8 @@ async fn up(
             .snapshot
             .slots
         {
-            println!("  {indent}{slot} = {}（rev {}）", state.value(), state.rev);
+            let line = shorten(show_slot(&slot, &state.value(), state.rev));
+            println!("  {indent}{line}");
         }
     }
     if keys.len() == 1 {
@@ -662,10 +687,16 @@ async fn relay(
     if authorized {
         println!("{AUTHORIZED}");
     }
+    if token.is_some() && !authorized {
+        println!(
+            "注意: --jwks が無いので、このマシンの誰でもトークンなしで演者として入れる（上流にはこの中継の資格で届く）"
+        );
+    }
     // 中継の手元の状態と、以後の変動（上流から届いたものも、下流の頼みで確定したものも）を表示する
     let changes = relay.observe();
     for (slot, state) in relay.snapshot().map(|s| s.slots).unwrap_or_default() {
-        println!("  {slot} = {}（rev {}）", state.value(), state.rev);
+        let line = shorten(show_slot(&slot, &state.value(), state.rev));
+        println!("  {line}");
     }
     println!("止めるには Ctrl-C");
 
@@ -702,7 +733,7 @@ async fn watch(key: FieldKey, connect: SocketAddr, token: Option<&str>) -> anyho
         info.life
     );
     for (slot, state) in slave.snapshot().slots {
-        println!("  {slot} = {}（rev {}）", state.value(), state.rev);
+        println!("  {}", show_slot(&slot, &state.value(), state.rev));
     }
     loop {
         tokio::select! {
@@ -1028,6 +1059,20 @@ mod tests {
         // 入る側は待ち受けないので --jwks は無く、up は入らないので --token は無い
         assert!(parse(&["watch", "--jwks", "hub.json"]).is_err());
         assert!(parse(&["up", "--token", "a.b.c"]).is_err());
+    }
+
+    #[test]
+    fn shown_slots_cannot_forge_lines() {
+        let shown = show_slot(
+            "presence.a.x\nlight\u{1b}[2J色",
+            &serde_json::json!("a\nb"),
+            1,
+        );
+        assert_eq!(shown, r#"presence.a.x\nlight\u{1b}[2J色 = "a\nb"（rev 1）"#);
+        assert_eq!(shorten(shown.clone()), shown);
+        let long = shorten("あ".repeat(LOG_LINE_CHARS + 1));
+        assert!(long.starts_with(&"あ".repeat(LOG_LINE_CHARS)));
+        assert!(long.ends_with("…（903 バイト）"), "{long}");
     }
 
     #[test]

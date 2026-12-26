@@ -402,6 +402,11 @@ async fn guarded_up_and_relay_take_tokens() {
         "{}",
         text(&out)
     );
+    // 置いていない field は、認可で断られても running とは言わない
+    let out = run(&["ps", "--connect", &connect, "--field", "~typo"]).await;
+    let ps = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(ps.contains("field: stopped"), "{}", text(&out));
+    assert!(!ps.contains("field: running"), "{}", text(&out));
     let out = run(&["ps", "--connect", &connect, "--token", &audience]).await;
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("field: running — ~hq（"),
@@ -472,4 +477,40 @@ async fn guarded_up_and_relay_take_tokens() {
         let (status, _) = daemon.terminate().await;
         assert!(status.success(), "exit 0 で終わらない: {status:?}");
     }
+}
+
+/// 入れない相手が大きな名札で断られ続けても、ログ（stderr）は太らない
+#[tokio::test]
+async fn refused_strangers_cannot_fill_the_log() {
+    let issuer = Issuer::new("k1");
+    let jwks = JwksFile::write("flood", &issuer);
+    let mut up = Command::new(env!("CARGO_BIN_EXE_field"))
+        .args(["up", "--listen", "[::1]:0", "--jwks", jwks.path()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(up.stdout.take().unwrap()).lines();
+    let first = within("最初の行", stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, rest) = first.split_once("待ち受け ").unwrap();
+    let addr: SocketAddr = rest.trim_end_matches('）').parse().unwrap();
+
+    let huge = FieldKey::new("x".repeat(1_000_000), "hq");
+    for key in [&huge, &huge, &hq(), &hq(), &hq()] {
+        let refused = within("断られる", FieldSlave::join(addr, key)).await;
+        assert!(refused.is_err_and(|error| error.to_string().contains("unauthorized")));
+    }
+    up.kill().await.unwrap();
+    let mut log = String::new();
+    let mut stderr = up.stderr.take().unwrap();
+    tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut log)
+        .await
+        .unwrap();
+    assert!(log.contains("入場を断った（置いていない field）"), "{log}");
+    assert!(log.len() < 2_000, "{} バイト", log.len());
 }

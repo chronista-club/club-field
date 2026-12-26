@@ -32,7 +32,8 @@
 //! （1 人の頼みの順番を保つ）。
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use unison::ProtocolServer;
@@ -169,6 +170,18 @@ impl FeedSource for Visit {
     }
 }
 
+/// 入っていない相手が起こせる警告を書いてよいか: プロセス全体で 1 秒に 1 行まで（超えたぶんは捨てる）。
+/// 外から届く入口で、断られ続けるだけでログ（ディスク）を埋められないように
+fn may_log_stranger() -> bool {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = last.is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+    if ok {
+        *last = Some(Instant::now());
+    }
+    ok
+}
+
 /// presence 1 本ぶんの応対
 async fn serve_presence(
     host: Arc<Host>,
@@ -227,7 +240,10 @@ async fn serve_presence(
                     .await
             }
             other => {
-                tracing::warn!("知らない request: {other}");
+                if may_log_stranger() {
+                    let name: String = other.chars().take(64).collect();
+                    tracing::warn!("知らない request: {name:?}");
+                }
                 channel
                     .send_error(
                         message.id,
@@ -262,11 +278,17 @@ async fn join(
         .and_then(|value| serde_json::from_value(value).ok())
         .ok_or("bad_request")?;
     let key = FieldKey::new(request.owner, request.name);
-    // 入る先を引く前に確かめる。理由はこちらのログにだけ残す（key は確かめる前の値なので {:?} で囲む）
+    // 入る先を引く前に確かめる。理由はこちらのログにだけ残す
     let role = auth
         .admit(&key, request.join_token.as_deref())
         .map_err(|reason| {
-            tracing::warn!("入場を断った（{:?}）: {reason}", key.canonical());
+            // 名乗られた key は確かめる前の値なので、置いてある field のものだけを出す
+            if may_log_stranger() {
+                match host.find(&key) {
+                    Some(_) => tracing::warn!("入場を断った（{key}）: {reason}"),
+                    None => tracing::warn!("入場を断った（置いていない field）: {reason}"),
+                }
+            }
             "unauthorized"
         })?;
     let door = host.find(&key).ok_or("no_such_field")?;
