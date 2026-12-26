@@ -64,10 +64,22 @@ jobs:
   model:
     name: Model (Quint)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      # quint が evaluator を GitHub から取るとき、未認証の API 制限（60 回/時）で落ちないようにする
-      - run: docs/model/check.sh
+      # quint は evaluator を未認証の GitHub API で取りに行き、制限（60 回/時）で落ちることがある。
+      # quint 0.33.1 は GITHUB_TOKEN を読まないので、認証付きの gh で先に置いておく（あれば取りに行かない）。
+      # 版は check.sh の quint に合わせる（quint 0.33.1 → evaluator v0.7.1）
+      - name: Install Quint evaluator
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVALUATOR: v0.7.1
+        run: |
+          dir="$HOME/.quint/rust-evaluator-$EVALUATOR"
+          mkdir -p "$dir"
+          gh release download "evaluator/$EVALUATOR" --repo quint-co/quint \
+            --pattern quint_evaluator-x86_64-unknown-linux-gnu.tar.gz --output - | tar -xz -C "$dir"
+          test -x "$dir/quint_evaluator"
+      - run: docs/model/check.sh

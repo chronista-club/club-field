@@ -922,6 +922,8 @@ mod tests {
         );
         assert!(parse_line("light 0.8", &many).is_err());
         assert!(parse_line("~studio light", &many).is_err());
+        let refused = format!("{:#}", parse_line("#studio light 1", &many).unwrap_err());
+        assert!(refused.contains("`#` は Room の記号"), "{refused}");
         assert!(parse_line("@waki~studio light 1", &many).is_err());
         assert!(parse_line("studio light 1", &many).is_err());
     }
