@@ -39,12 +39,22 @@ pub struct FieldSlave {
 impl FieldSlave {
     /// 入る。手元に Slave を立て、裏で feed を吸い上げ始める
     pub async fn join(addr: SocketAddr, key: &FieldKey) -> Result<Self, JoinError> {
+        Self::join_with_token(addr, key, None).await
+    }
+
+    /// `join_token`（Hub が署名した入場券）を見せて入る。
+    /// 認可のある入口が断ると `Refused("unauthorized")`
+    pub async fn join_with_token(
+        addr: SocketAddr,
+        key: &FieldKey,
+        join_token: Option<&str>,
+    ) -> Result<Self, JoinError> {
         let client = ProtocolClient::insecure_localhost()
             .map_err(|error| JoinError::Network(error.to_string()))?;
         // feed は field の側から開かれる。つなぐ前に受け口を置いておく
         let feed = FeedAcceptor::register(&client, FEED).await;
         // つないだ後に失敗したら、必ず切ってから返す（ProtocolClient は手放しても切れない）
-        let (snapshot, channel, feed) = match enter(&client, addr, key, feed).await {
+        let (snapshot, channel, feed) = match enter(&client, addr, key, join_token, feed).await {
             Ok(entered) => entered,
             Err(error) => {
                 let _ = client.disconnect().await;
@@ -119,6 +129,7 @@ async fn enter(
     client: &ProtocolClient,
     addr: SocketAddr,
     key: &FieldKey,
+    join_token: Option<&str>,
     feed: FeedAcceptor,
 ) -> Result<(FieldSnapshot, Arc<UnisonChannel>, UnisonStream), JoinError> {
     let network = |error: &dyn std::fmt::Display| JoinError::Network(error.to_string());
@@ -135,6 +146,7 @@ async fn enter(
     let request = JoinRequest {
         owner: key.owner.clone(),
         name: key.name.clone(),
+        join_token: join_token.map(str::to_owned),
     };
     let reply: JoinReply = channel
         .request(JOIN, &request)

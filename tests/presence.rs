@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use field::auth::{AuthPolicy, JwksStore};
 use field::client::{FieldSlave, JoinError};
 use field::core::{FieldKey, FieldSnapshot, Place};
 use field::host::Host;
@@ -16,6 +17,9 @@ use field::protocol::{
 };
 use field::relay::RelayHandle;
 use field::sync::{FeedAcceptor, Slave, SlotState, SlotUpdate, SyncError, proto};
+
+mod common;
+use common::{Issuer, claims, now, with};
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -382,6 +386,7 @@ async fn set_without_join_is_refused() {
             &JoinRequest {
                 owner: "mako".into(),
                 name: "studio".into(),
+                join_token: None,
             },
         ),
     )
@@ -395,6 +400,7 @@ async fn set_without_join_is_refused() {
             &JoinRequest {
                 owner: "mako".into(),
                 name: "studio".into(),
+                join_token: None,
             },
         ),
     )
@@ -458,6 +464,7 @@ async fn client_without_feed_is_dropped() {
             &JoinRequest {
                 owner: "mako".into(),
                 name: "studio".into(),
+                join_token: None,
             },
         ),
     )
@@ -1070,6 +1077,7 @@ async fn proto_set_on_presence_keeps_bytes() {
             &JoinRequest {
                 owner: "mako".into(),
                 name: "studio".into(),
+                join_token: None,
             },
         ),
     )
@@ -1312,6 +1320,7 @@ async fn list_then_join_then_set_on_one_presence() {
             &JoinRequest {
                 owner: target.owner.clone(),
                 name: target.name.clone(),
+                join_token: None,
             },
         ),
     )
@@ -1355,4 +1364,197 @@ async fn list_then_join_then_set_on_one_presence() {
     let _ = client.disconnect().await;
     drop(other);
     server.shutdown().await;
+}
+
+// ── 認可（join_token）とロール ─────────────────────────────
+
+const STUDIO: &str = "@mako~studio";
+
+fn policy(issuer: &Issuer) -> AuthPolicy {
+    AuthPolicy::Jwks(Arc::new(JwksStore::from_json(&issuer.jwks()).unwrap()))
+}
+
+async fn start_guarded(issuer: &Issuer) -> (Arc<Host>, FieldServer) {
+    let host = Arc::new(Host::new());
+    let server = FieldServer::start_with_auth(host.clone(), "[::1]:0", policy(issuer))
+        .await
+        .expect("サーバが立ち上がらない");
+    (host, server)
+}
+
+async fn try_join(server: &FieldServer, token: Option<&str>) -> Result<FieldSlave, JoinError> {
+    let key = mako_studio();
+    let joining = FieldSlave::join_with_token(server.local_addr(), &key, token);
+    within("入る", joining).await
+}
+
+/// `role` / `sub` のトークンで `@mako~studio` に入る
+async fn join_as(server: &FieldServer, issuer: &Issuer, role: &str, sub: &str) -> FieldSlave {
+    try_join(server, Some(&issuer.admit(STUDIO, role, sub)))
+        .await
+        .expect("トークンがあるのに入れない")
+}
+
+async fn until_value(slave: &mut Slave, slot: &str, value: Value) {
+    until(slave, slot, |slave| {
+        slave.get(slot).map(|state| state.value()) == Some(value.clone())
+    })
+    .await;
+}
+
+async fn assert_forbidden(slave: &Slave, slot: &str) {
+    assert_eq!(
+        within("断られる", slave.set(slot, json!("bad"))).await,
+        Err(SyncError::Refused("forbidden".into())),
+        "{slot}"
+    );
+}
+
+#[tokio::test]
+async fn guarded_field_refuses_bad_tokens_as_unauthorized() {
+    let issuer = Issuer::new("k1");
+    let (host, server) = start_guarded(&issuer).await;
+    let field = host.create(mako_studio(), Place::Local, 1).unwrap();
+    let good = claims(STUDIO, "performer", "usr_mako");
+
+    for (what, token) in [
+        ("無い", None),
+        ("トークンではない", Some("not-a-token".to_string())),
+        (
+            "別の鍵の署名",
+            Some(Issuer::new("k1").admit(STUDIO, "performer", "usr_mako")),
+        ),
+        (
+            "別の field",
+            Some(issuer.admit("@mako~live", "performer", "usr_mako")),
+        ),
+        (
+            "期限切れ",
+            Some(issuer.token(&with(good, "exp", json!(now() - 60)))),
+        ),
+    ] {
+        let refused = try_join(&server, token.as_deref()).await;
+        assert!(
+            matches!(&refused, Err(JoinError::Refused(reason)) if reason == "unauthorized"),
+            "{what}: {:?}",
+            refused.err()
+        );
+    }
+    assert_eq!(field.status().await.unwrap().visitors, 0);
+
+    // 無い field でも、認可が先（`no_such_field` とは言わない）
+    let nowhere = FieldKey::new("mako", "nowhere");
+    assert_eq!(refused_reason(&server, &nowhere).await, "unauthorized");
+    // 一覧は、入る前の案内なので誰にでも答える
+    assert_eq!(list(&server).await, [mako_studio()]);
+    // 正しいトークンなら入れる
+    join_as(&server, &issuer, "performer", "usr_mako").await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn performers_share_the_stage() {
+    let issuer = Issuer::new("k1");
+    let (host, server) = start_guarded(&issuer).await;
+    let field = host.create(mako_studio(), Place::Local, 1).unwrap();
+    // 同じ人の 2 つのセッション（Ladyland と DarkNight）
+    let mut ladyland = join_as(&server, &issuer, "performer", "usr_mako").await;
+    let mut darknight = join_as(&server, &issuer, "performer", "usr_mako").await;
+    until_visitors(&field, 2).await;
+
+    ladyland.set("light", json!(0.8)).await.unwrap();
+    darknight.set("sound", json!("drop")).await.unwrap();
+    until_value(&mut darknight, "light", json!(0.8)).await;
+    until_value(&mut ladyland, "sound", json!("drop")).await;
+    // 同じ要素も、観客の要素も置き換えられる
+    darknight.set("light", json!(0.1)).await.unwrap();
+    until_value(&mut ladyland, "light", json!(0.1)).await;
+    ladyland
+        .set("presence.usr_alice.avatar", json!("spot"))
+        .await
+        .unwrap();
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn audience_sets_only_its_own_presence() {
+    let issuer = Issuer::new("k1");
+    let (host, server) = start_guarded(&issuer).await;
+    let field = host.create(mako_studio(), Place::Local, 1).unwrap();
+    let mut alice = join_as(&server, &issuer, "audience", "usr_alice").await;
+    let mut bob = join_as(&server, &issuer, "audience", "gst_bob").await;
+
+    // ステージの変動は feed で届く
+    field.set("light", json!(1)).await.unwrap();
+    until_value(&mut alice, "light", json!(1)).await;
+    until_value(&mut bob, "light", json!(1)).await;
+
+    // 自分の要素は確定して、全員に届く
+    let own = "presence.usr_alice.avatar";
+    alice.set(own, json!("cat")).await.unwrap();
+    until_value(&mut bob, own, json!("cat")).await;
+    bob.set("presence.gst_bob.avatar", json!("dog"))
+        .await
+        .unwrap();
+
+    // ほかは断られ、正本は変わらない
+    let before = field.status().await.unwrap().snapshot.slots;
+    for slot in ["light", "new", "presence", "presence.usr_alice"] {
+        assert_forbidden(&alice, slot).await;
+    }
+    assert_forbidden(&alice, "presence.gst_bob.avatar").await;
+    assert_forbidden(&bob, own).await;
+    // 空の要素名は、役より先に形で断る
+    assert_eq!(
+        alice.set("", json!(1)).await,
+        Err(SyncError::Refused("bad_request".into()))
+    );
+    assert_eq!(field.status().await.unwrap().snapshot.slots, before);
+    // 断られても、入ったまま
+    alice.set(own, json!("fox")).await.unwrap();
+
+    server.shutdown().await;
+}
+
+/// 中継は Performer の資格で上流に入っているので、下流の観客を止められるのは中継の入口だけ
+#[tokio::test]
+async fn relay_does_not_lend_its_role_to_the_audience() {
+    let issuer = Issuer::new("k1");
+    let (host, origin_server) = start_guarded(&issuer).await;
+    let field = host.create(mako_studio(), Place::Local, 1).unwrap();
+    let upstream = join_as(&origin_server, &issuer, "performer", "svc_relay").await;
+    let relay_host = Arc::new(Host::new());
+    relay_host.relay(upstream).unwrap();
+    let relay_server = FieldServer::start_with_auth(relay_host, "[::1]:0", policy(&issuer))
+        .await
+        .unwrap();
+
+    // 中継も、トークンなしでは入れない
+    assert_eq!(
+        refused_reason(&relay_server, &mako_studio()).await,
+        "unauthorized"
+    );
+    let alice = join_as(&relay_server, &issuer, "audience", "usr_alice").await;
+    let mut performer = join_as(&relay_server, &issuer, "performer", "usr_mako").await;
+
+    alice
+        .set("presence.usr_alice.avatar", json!("cat"))
+        .await
+        .unwrap();
+    performer.set("light", json!(0.5)).await.unwrap();
+    until_value(&mut performer, "presence.usr_alice.avatar", json!("cat")).await;
+    let before = field.status().await.unwrap().snapshot.slots;
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        ["light", "presence.usr_alice.avatar"]
+    );
+
+    assert_forbidden(&alice, "light").await;
+    assert_forbidden(&alice, "presence.gst_bob.avatar").await;
+    assert_eq!(field.status().await.unwrap().snapshot.slots, before);
+
+    relay_server.shutdown().await;
+    origin_server.shutdown().await;
 }

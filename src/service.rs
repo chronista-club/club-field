@@ -13,7 +13,7 @@
 //!
 //! 試すときは `CLUB_FIELD_SERVICE_LABEL`（ラベル）と `CLUB_FIELD_SERVICE_HOME`（`HOME` の代わり）で差し替える。
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -195,10 +195,22 @@ pub fn isolation_problems(
     found
 }
 
-/// launchd に渡す起動の引数: 退避した実行ファイルを、フォアグラウンドの `field up` で起こす（`-d` は付けない）
+/// 待ち受け先に、同じマシンからつなぐときのアドレス（`0.0.0.0` / `[::]` は、同じ種類の loopback に読み替える）
+pub fn connect_addr(listen: SocketAddr) -> SocketAddr {
+    let ip = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    SocketAddr::new(ip, listen.port())
+}
+
+/// launchd に渡す起動の引数: 退避した実行ファイルを、フォアグラウンドの `field up` で起こす（`-d` は付けない）。
+/// `jwks` は絶対パスで渡す（常駐の作業ディレクトリは、`up -d` を打った場所と違う）
 pub fn program_arguments(
     bin: &Path,
     listen: SocketAddr,
+    jwks: Option<&str>,
     place: &str,
     keys: &[FieldKey],
     initial: &[String],
@@ -211,6 +223,10 @@ pub fn program_arguments(
         "--place".to_string(),
         place.to_string(),
     ];
+    if let Some(jwks) = jwks {
+        args.push("--jwks".to_string());
+        args.push(jwks.to_string());
+    }
     for key in keys {
         args.push("--field".to_string());
         args.push(key.canonical());
@@ -452,6 +468,17 @@ pub mod launchd {
         Ok(())
     }
 
+    /// `pid` が UDP（QUIC）の `port` を持っているか（`lsof`）
+    pub fn holds_udp_port(pid: u32, port: u16) -> bool {
+        Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid.to_string()])
+            .arg(format!("-iUDP:{port}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     pub fn is_alive(pid: u32) -> bool {
         Command::new("kill")
             .args(["-0", &pid.to_string()])
@@ -658,6 +685,7 @@ mod tests {
         let args = program_arguments(
             Path::new("/Users/mako/.local/share/club-field/bin/field"),
             addr("[::1]:7879"),
+            None,
             "local",
             &keys,
             &["~studio light=0.8".to_string()],
@@ -680,6 +708,46 @@ mod tests {
             ]
         );
         assert!(!args.iter().any(|arg| arg == "-d" || arg == "--detach"));
+    }
+
+    #[test]
+    fn program_arguments_carry_the_jwks() {
+        let args = program_arguments(
+            Path::new("/bin/field"),
+            addr("0.0.0.0:7879"),
+            Some("/etc/hub jwks.json"),
+            "cloud",
+            &[FieldKey::parse("@mako~live").unwrap()],
+            &[],
+        );
+        assert_eq!(
+            args,
+            [
+                "/bin/field",
+                "up",
+                "--listen",
+                "0.0.0.0:7879",
+                "--place",
+                "cloud",
+                "--jwks",
+                "/etc/hub jwks.json",
+                "--field",
+                "@mako~live",
+            ]
+        );
+    }
+
+    #[test]
+    fn wildcard_listen_is_reached_through_loopback() {
+        for (listen, connect) in [
+            ("0.0.0.0:7879", "127.0.0.1:7879"),
+            ("[::]:7879", "[::1]:7879"),
+            ("[::1]:7879", "[::1]:7879"),
+            ("127.0.0.1:1", "127.0.0.1:1"),
+            ("192.168.1.5:7879", "192.168.1.5:7879"),
+        ] {
+            assert_eq!(connect_addr(addr(listen)), addr(connect));
+        }
     }
 
     #[test]

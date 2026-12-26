@@ -29,10 +29,14 @@ protocol "field" version="0.1.0" {
 
         // 入る。1 つの channel で入れる field は 1 つ。
         // 応答は、その時点の field の状態。入れないときは error だけが返る。
-        // 応答の前に、field の側から feed が開かれる
+        // 応答の前に、field の側から feed が開かれる。
+        // 認可のある入口では join_token が要る（Chronista Hub が署名した短命の EdDSA JWT。aud は "club-field"、
+        // field は入る先のアドレス、role は "performer" か "audience"）。確かめるのは入るときの 1 回だけ。
+        // 認可の無い入口（手元の開発）では省く。付いていても見ない
         request "Join" description="Enter a field. Returns its current state; later changes arrive on the feed channel." {
             field "owner" type="string" required=#true
             field "name" type="string" required=#true
+            field "join_token" type="string"
             returns "JoinReply" {
                 field "owner" type="string"
                 field "name" type="string"
@@ -42,12 +46,14 @@ protocol "field" version="0.1.0" {
                 field "life" type="int"
                 // 要素ごとの状態: { "<要素名>": { "rev": int, "value": any } }
                 field "slots" type="json"
-                // 入れなかった理由: "no_such_field" | "stopped" | "already_joined" | "bad_request" | "feed_unavailable"
+                // 入れなかった理由: "no_such_field" | "stopped" | "already_joined" | "bad_request" | "feed_unavailable" |
+                // "unauthorized"（join_token が無い・正しくない・期限切れ・別の field のもの。どれかは返さない）
                 field "error" type="string"
             }
         }
 
         // 置き換えを頼む。field（Origin）が、その要素の rev を 1 つ進めて確定する。
+        // performer はどの要素も、audience は自分専用の要素 presence.<sub>.<rest> だけ頼める（ほかは "forbidden"）。
         // 応答は確定した変動。同じ変動は、入っている全員（頼んだ人も）に feed でも届く
         // field は buffa の形（unison::sync::proto::SetRequestProto、value は payload のバイト列）も受け取る。
         // field に直接入っているときは、そのバイト列のまま確定する。中継は上流へ JSON で運ぶので、
@@ -61,6 +67,7 @@ protocol "field" version="0.1.0" {
                 field "rev" type="int"
                 field "value" type="json"
                 // 確定しなかった理由: "not_joined" | "stopped" | "bad_request" |
+                // "forbidden"（役がこの要素の置き換えを許さない。中継も、上流へ運ぶ前に断る） |
                 // "unreachable"（中継が上流に届けられなかった。確定したかは分からず、確定していれば feed で届く）。
                 // 中継の上流が頼みの途中で切れたときは "stopped" が返ることがあり、このときも確定したかは分からない
                 field "error" type="string"

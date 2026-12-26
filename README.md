@@ -17,14 +17,15 @@ Slave から頼むと、Origin が確定して全員に届ける。
 |---|---|
 | field を持つ（起動する） | 何を置くか（要素の種類と中身の形） |
 | 入る / 出ていく | 描画するクライアント |
-| 要素を置き換える（持ち主が直接 / 入った人が頼む） | 認可（誰が頼めるか）、住所 |
+| 要素を置き換える（持ち主が直接 / 入った人が頼む） | 住所 |
+| 入場の認可（Chronista Hub の `join_token`）とロール（演者 / 観客） | Hub からの公開鍵の自動の取り直し |
 | 手元の写し（Slave）が自動で同期する | クラウドの置き場 |
 | 写しを、さらに下流の写しへ中継する（同じプロセスの中） | どの中継に入るかの案内、つなぎ替え |
 | QUIC で下流を待ち受ける中継（`field relay`。何段でも） | |
 | 止まる / 立ち上がり直す | |
 | 常駐させる・様子を見る・止める・片付ける（`field up -d` / `ps` / `down` / `remove`。macOS） | ほかの OS の常駐 |
 
-待ち受けは自分のマシンの中（loopback）だけ。認可がまだ無いため。
+待ち受けは、認可が無ければ自分のマシンの中（loopback）だけ。`--jwks` で認可を有効にすると、外から届くアドレスでも待ち受けられる。
 
 ## 動かす
 
@@ -104,12 +105,30 @@ cargo run -- relay --field '@mako~live' --listen '[::1]:7882'  # 上流に field
 中継の先に、さらに中継を重ねられる（`--connect` に中継の待ち受け先）。
 中継は、上流が止まると下流を外して終わる。Ctrl-C か SIGTERM なら上流から出ていき、下流を外して終わる。
 
+### 認可を付ける
+
+```bash
+cargo run -- up --field '@mako~live' --listen '[::]:7879' --jwks hub-jwks.json   # Hub の公開鍵（JWK Set）を渡す
+export CLUB_FIELD_JOIN_TOKEN=…                                                   # Hub が出した join_token（--token でも渡せる）
+cargo run -- watch --field '@mako~live'
+cargo run -- relay --field '@mako~live' --listen '[::]:7881' --jwks hub-jwks.json  # 上流にはトークンを見せ、下流にはトークンを求める
+```
+
+| 役（トークンの `role`） | 置き換えられる要素 |
+|---|---|
+| `performer` | すべて |
+| `audience` | 自分専用の `presence.<sub>.<rest>` だけ（ほかは `forbidden`） |
+
+トークンは EdDSA（Ed25519）の JWT で、field は公開鍵だけで確かめる（DB も Hub への問い合わせも無い）。
+正しくなければ `unauthorized`。一覧（`List`）はトークンなしでも見える。`up -d` にも `--jwks` を渡せる。
+`field` コマンドからつなげるのは、いまは loopback だけ（証明書を検証しないため）。
+
 ## 確かめる
 
 ```bash
 cargo test              # プログラムのテスト（結合テストは本物の QUIC を loopback で張る。macOS では試験用ラベルで本物の launchd にも載せる）
 vp chain check          # VP Chains の定義の検証
-docs/model/check.sh     # モデルの検査（Quint。bun が要る。3 分ほど）
+docs/model/check.sh     # モデルの検査（Quint。bun が要る。3 分ほど。認可だけなら `check.sh auth` で 10 秒ほど）
 ```
 
 ## 文書
@@ -117,7 +136,7 @@ docs/model/check.sh     # モデルの検査（Quint。bun が要る。3 分ほ�
 | 何 | どこ |
 |---|---|
 | 仕様（何を、なぜ） | [docs/spec/01-field.md](docs/spec/01-field.md) |
-| モデル（どう振る舞うか。Quint） | [docs/model/field.qnt](docs/model/field.qnt) |
+| モデル（どう振る舞うか。Quint） | 配達 [docs/model/field.qnt](docs/model/field.qnt)、認可とロール [docs/model/auth.qnt](docs/model/auth.qnt) |
 | 設計（どう作ったか） | [docs/design/01-field-program.md](docs/design/01-field-program.md) |
 
 ## 構成
@@ -125,7 +144,7 @@ docs/model/check.sh     # モデルの検査（Quint。bun が要る。3 分ほ�
 | 層 | ファイル | 役割 |
 |---|---|---|
 | 同期（汎用） | [club-unison](https://github.com/chronista-club/club-unison) の `unison::sync` | Origin ↔ Slave の同期、QUIC の運び方、中継。field を知らない。field からは `field::sync` の名で見える |
-| field | `src/core.rs` ほか | 名札（持ち主・名前・場所）、入る・出ていく・止まる、中継に名札を付ける（`src/relay.rs`）、QUIC の入口 |
+| field | `src/core.rs` ほか | 名札（持ち主・名前・場所）、入る・出ていく・止まる、中継に名札を付ける（`src/relay.rs`）、QUIC の入口、認可とロール（`src/auth.rs`） |
 | 常駐 | `src/service.rs`・`src/daemon.rs`・`.vp.kdl`・`scripts/chains/` | 置き場・LaunchAgent・ライフサイクル（`up -d` / `ps` / `down` / `remove`）、VP Chains |
 
 `unison::sync` は crates.io の `club-unison` 2.4 から入っている。いまは 2.5（`Cargo.toml` は `club-unison = "2.5"`、
