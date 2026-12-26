@@ -1102,11 +1102,11 @@ async fn proto_set_on_presence_keeps_bytes() {
     server.shutdown().await;
 }
 
-// ── 手元の field（`#<name>`、持ち主が空） ─────────────────────
+// ── 手元の field（`~<name>`、持ち主が空） ─────────────────────
 
 #[tokio::test]
 async fn local_shorthand_join_set_and_relay_over_quic() {
-    let studio = FieldKey::parse("#studio").unwrap();
+    let studio = FieldKey::parse("~studio").unwrap();
     assert_eq!(studio, FieldKey::new("", "studio"));
     let (host, origin_server) = start().await;
     let field = host.create(studio.clone(), Place::Local, 3).unwrap();
@@ -1131,7 +1131,7 @@ async fn local_shorthand_join_set_and_relay_over_quic() {
     })
     .await;
 
-    // Relay: 中継も同じ鍵（`#studio`）で下流を入れ、下流の頼みも Origin で確定する
+    // Relay: 中継も同じ鍵（`~studio`）で下流を入れ、下流の頼みも Origin で確定する
     let (relay, relay_server) = start_relay(&origin_server, &studio).await;
     assert_eq!(relay.key(), &studio);
     let leaf = join(&relay_server, &studio).await;
@@ -1144,7 +1144,7 @@ async fn local_shorthand_join_set_and_relay_over_quic() {
         Some(&state(confirmed.rev, json!("wide")))
     );
 
-    // 持ち主の違う同じ名前（`@mako#studio`）は別物で、入れない
+    // 持ち主の違う同じ名前（`@mako~studio`）は別物で、入れない
     assert_eq!(
         refused_reason(&origin_server, &mako_studio()).await,
         "no_such_field"
@@ -1158,7 +1158,7 @@ async fn local_shorthand_join_set_and_relay_over_quic() {
 #[tokio::test]
 async fn join_with_empty_name_is_refused() {
     let (host, server) = start().await;
-    host.create(FieldKey::parse("#studio").unwrap(), Place::Local, 1)
+    host.create(FieldKey::parse("~studio").unwrap(), Place::Local, 1)
         .unwrap();
     // 名前が空の field は作れないので、名前が空では入れない
     assert!(host.create(FieldKey::new("", ""), Place::Local, 1).is_err());
@@ -1171,7 +1171,7 @@ async fn join_with_empty_name_is_refused() {
 // ── List: この入口が置いている field の一覧（Join の前に名前を知る） ─────
 
 fn hq() -> FieldKey {
-    FieldKey::parse("#hq").unwrap()
+    FieldKey::parse("~hq").unwrap()
 }
 
 /// `List` を生の channel で呼び、応答の JSON をそのまま返す（クライアント 3 つが読む形の確かめ）
@@ -1217,7 +1217,7 @@ async fn list_returns_the_single_local_field() {
 
 #[tokio::test]
 async fn list_returns_fields_and_relays_in_key_order() {
-    // 上流に @mako#studio。下流の入れ物に、field 2 つと、その中継を並べる
+    // 上流に @mako~studio。下流の入れ物に、field 2 つと、その中継を並べる
     let (upstream_host, upstream) = start().await;
     upstream_host
         .create(mako_studio(), Place::Local, 1)
