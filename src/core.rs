@@ -26,6 +26,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::quota::{self, Ledger};
 use crate::sync::{self, Origin, SlotState, SlotUpdate, Subscription};
 
 /// field を指す鍵。持ち主の中で名前は一意
@@ -185,9 +186,13 @@ pub struct FieldSnapshot {
 }
 
 impl FieldSnapshot {
-    /// 名札と状態を合わせる
-    pub fn new(info: FieldInfo, state: sync::Snapshot) -> Self {
+    /// 名札と状態を合わせる。片付いた（`null` の）観客の要素は載せない。
+    /// 後でまた置かれたら、続きの rev の変動として届く
+    pub fn new(info: FieldInfo, mut state: sync::Snapshot) -> Self {
         debug_assert_eq!(info.life, state.life);
+        state
+            .slots
+            .retain(|slot, state| !quota::is_vacant(slot, state));
         Self {
             owner: info.owner,
             name: info.name,
@@ -227,6 +232,9 @@ pub enum FieldError {
     NotJoined,
     #[error("要素の名前が空")]
     EmptySlotName,
+    /// 観客の頼みが決まりに合わない。中身は `SetReply` の error
+    #[error("観客の頼みを断った: {0}")]
+    AudienceRefused(&'static str),
     #[error("代は前より大きくなければならない（前 {previous}、今回 {given}）")]
     LifeNotNewer { previous: u64, given: u64 },
     #[error("field の鍵が正しくない（{key}）: {error}")]
@@ -246,6 +254,9 @@ pub struct Field {
     origin: Origin,
     running: bool,
     visitors: BTreeSet<VisitorId>,
+    /// 入っている人のうち、観客とその `sub`
+    audience: BTreeMap<VisitorId, String>,
+    ledger: Ledger,
 }
 
 impl Field {
@@ -261,6 +272,8 @@ impl Field {
             origin: Origin::new(life),
             running: true,
             visitors: BTreeSet::new(),
+            audience: BTreeMap::new(),
+            ledger: Ledger::default(),
         })
     }
 
@@ -332,18 +345,61 @@ impl Field {
         Ok((FieldSnapshot::new(self.info(), state), subscription))
     }
 
+    /// 観客として入る。置き換えは [`Field::set_as_audience`] で頼む
+    pub fn join_as_audience(
+        &mut self,
+        visitor: VisitorId,
+        sub: &str,
+    ) -> Result<(FieldSnapshot, Subscription), FieldError> {
+        let joined = self.join(visitor)?;
+        self.audience.insert(visitor, sub.to_owned());
+        self.ledger.enter(sub);
+        Ok(joined)
+    }
+
     /// 入らずに見る: 以後の変動の購読（持ち主の手元の表示など。入っている人には数えない）
     pub fn observe(&self) -> Subscription {
         self.origin.subscribe().1
     }
 
-    /// 出ていく
+    /// 出ていく。観客の最後のセッションなら、その人が置いた要素を片付ける（`null` にする）
     pub fn leave(&mut self, visitor: VisitorId) -> Result<(), FieldError> {
-        if self.visitors.remove(&visitor) {
-            Ok(())
-        } else {
-            Err(FieldError::NotJoined)
+        if !self.visitors.remove(&visitor) {
+            return Err(FieldError::NotJoined);
         }
+        if let Some(sub) = self.audience.remove(&visitor)
+            && self.ledger.leave(&sub)
+        {
+            for slot in self.ledger.held(&sub) {
+                let vacant = |state: &SlotState| quota::is_vacant(&slot, state);
+                if self.with_slot(&slot, vacant) == Some(false) {
+                    self.set_bytes(&slot, quota::empty_payload())?;
+                }
+                self.ledger.vacate(&sub, &slot);
+            }
+            self.ledger.forget(&sub);
+        }
+        Ok(())
+    }
+
+    /// 観客が置き換える: 割り当て（[`crate::quota`]）に収まる JSON だけを、詰めた形で確定する。
+    /// 要素が自分のものか（[`crate::auth::Role::can_set`]）は、入口が先に確かめている
+    pub fn set_as_audience(
+        &mut self,
+        visitor: VisitorId,
+        slot: &str,
+        payload: &[u8],
+    ) -> Result<SlotUpdate, FieldError> {
+        if !self.running {
+            return Err(FieldError::Stopped);
+        }
+        // 出ていった後に届いた頼みは確定しない（片付けた後に残るため）
+        let sub = self.audience.get(&visitor).ok_or(FieldError::NotJoined)?;
+        let payload = quota::check_payload(slot, payload).map_err(FieldError::AudienceRefused)?;
+        self.ledger
+            .reserve(sub, slot, &payload, || self.origin.snapshot())
+            .map_err(FieldError::AudienceRefused)?;
+        self.set_bytes(slot, payload)
     }
 
     /// 置き換える: 要素の値（バイト列）を置き換えて確定する（その要素の rev が 1 つ進む）。
@@ -381,6 +437,8 @@ impl Field {
         }
         self.running = false;
         self.visitors.clear();
+        self.audience.clear();
+        self.ledger = Ledger::default();
         self.origin.close();
         Ok(())
     }
