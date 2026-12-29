@@ -42,10 +42,10 @@ use unison::network::server::ServerHandle;
 use unison::network::{MessageType, NetworkError, ProtocolMessage, UnisonChannel};
 
 use crate::auth::{AuthPolicy, Role};
-use crate::core::{FieldError, FieldKey, FieldSnapshot};
+use crate::core::{FieldError, FieldKey, FieldSnapshot, VisitorId};
 use crate::host::{Host, Hosted};
-use crate::relay::RelayPresence;
-use crate::runtime::Presence;
+use crate::relay::{RelayAudience, RelayHandle, RelayPresence};
+use crate::runtime::{FieldHandle, Presence};
 use crate::sync::{
     FeedSource, SlotUpdate, SyncError, into_set_reply, parse_set_request, spawn_feed,
 };
@@ -147,12 +147,20 @@ impl FieldServer {
 
 /// 入っている間の持ち物
 struct Joined {
-    /// 入った先（置き換えの頼みの行き先）
-    door: Hosted,
+    /// 置き換えの頼みの行き先
+    door: Door,
     /// 入るときに確かめた役（何を置き換えられるか）
     role: Role,
     /// 変動を feed へ書く係。これを止める = 入っていることを手放す = 出ていく
     forwarder: tokio::task::JoinHandle<()>,
+}
+
+/// 置き換えの頼みの行き先。観客の頼みは、割り当て（[`crate::quota`]）を見る口を通す
+enum Door {
+    Field(FieldHandle),
+    FieldAudience(FieldHandle, VisitorId),
+    Relay(RelayHandle),
+    RelayAudience(RelayHandle, RelayAudience),
 }
 
 /// 入っている、ということ。手放す（drop する）と出ていく
@@ -291,15 +299,27 @@ async fn join(
             }
             "unauthorized"
         })?;
-    let door = host.find(&key).ok_or("no_such_field")?;
-    let (snapshot, visit) = match &door {
-        Hosted::Field(field) => {
+    let (snapshot, visit, door) = match (host.find(&key).ok_or("no_such_field")?, &role) {
+        (Hosted::Field(field), Role::Performer) => {
             let (snapshot, presence) = field.join().await.map_err(|_| "stopped")?;
-            (snapshot, Visit::Field(presence))
+            (snapshot, Visit::Field(presence), Door::Field(field))
         }
-        Hosted::Relay(relay) => {
+        (Hosted::Field(field), Role::Audience { sub }) => {
+            let joined = field.join_as_audience(sub).await;
+            let (snapshot, presence) = joined.map_err(|_| "stopped")?;
+            let door = Door::FieldAudience(field, presence.visitor());
+            (snapshot, Visit::Field(presence), door)
+        }
+        (Hosted::Relay(relay), role) => {
             let (snapshot, presence) = relay.join().map_err(|_| "stopped")?;
-            (snapshot, Visit::Relay(presence))
+            let door = match role {
+                Role::Performer => Door::Relay(relay),
+                Role::Audience { sub } => {
+                    let audience = relay.enter_audience(sub);
+                    Door::RelayAudience(relay, audience)
+                }
+            };
+            (snapshot, Visit::Relay(presence), door)
         }
     };
     // 応答より先に feed を開く。開けなければ入れない（visit はここで手放され、出ていく）
@@ -340,32 +360,42 @@ async fn set(joined: &Joined, message: &ProtocolMessage) -> SetReply {
             error: "forbidden".into(),
         };
     }
-    let confirmed = match &joined.door {
-        Hosted::Field(field) => field
-            .set_bytes(request.slot, request.payload)
-            .await
-            .map_err(field_refusal),
-        // 上流が断った理由は、そのまま返す
-        Hosted::Relay(relay) => match relay.set_bytes(request.slot, request.payload).await {
-            // 上流に届いたか（確定したか）は分からない。確定していれば feed で届く。
-            // どの中継の頼みかをログに残すため、ここで応答にする（into_set_reply の警告には鍵が無い）
-            Err(SyncError::Unreachable(detail)) => {
-                tracing::warn!("中継 {}: 上流に届かない: {detail}", relay.key());
-                return SetReply::Refused {
-                    error: "unreachable".into(),
-                };
-            }
-            other => other,
-        },
+    let (slot, payload) = (request.slot, request.payload);
+    // 中継では、上流が断った理由をそのまま返す
+    let (confirmed, relay) = match &joined.door {
+        Door::Field(field) => {
+            let confirmed = field.set_bytes(slot, payload).await;
+            (confirmed.map_err(field_refusal), None)
+        }
+        Door::FieldAudience(field, visitor) => {
+            let confirmed = field.set_as_audience(*visitor, slot, payload).await;
+            (confirmed.map_err(field_refusal), None)
+        }
+        Door::Relay(relay) => (relay.set_bytes(slot, payload).await, Some(relay)),
+        Door::RelayAudience(relay, audience) => {
+            (audience.set_bytes(&slot, &payload).await, Some(relay))
+        }
     };
-    into_set_reply(confirmed)
+    match (confirmed, relay) {
+        // 上流に届いたか（確定したか）は分からない。確定していれば feed で届く。
+        // どの中継の頼みかをログに残すため、ここで応答にする（into_set_reply の警告には鍵が無い）
+        (Err(SyncError::Unreachable(detail)), Some(relay)) => {
+            tracing::warn!("中継 {}: 上流に届かない: {detail}", relay.key());
+            SetReply::Refused {
+                error: "unreachable".into(),
+            }
+        }
+        (confirmed, _) => into_set_reply(confirmed),
+    }
 }
 
-/// field の断りを、同期の層の断りに読み替える（`FieldHandle::set_bytes` が返すのは、
-/// 止まっている か 要素の名前が空 のどちらか）
+/// field の断りを、同期の層の断りに読み替える（置き換えの頼みに返るのは、止まっている・
+/// もう出ていった・要素の名前が空・観客の割り当てに合わない、のどれか）
 fn field_refusal(error: FieldError) -> SyncError {
     match error {
         FieldError::EmptySlotName => SyncError::Refused("bad_request".into()),
+        FieldError::AudienceRefused(reason) => SyncError::Refused(reason.into()),
+        FieldError::NotJoined => SyncError::Refused("not_joined".into()),
         _ => SyncError::Closed,
     }
 }

@@ -54,6 +54,8 @@ protocol "field" version="0.1.0" {
 
         // 置き換えを頼む。field（Origin）が、その要素の rev を 1 つ進めて確定する。
         // performer はどの要素も、audience は自分専用の要素 presence.<sub>.<rest> だけ頼める（ほかは "forbidden"）。
+        // audience の value は JSON で 16 KiB・入れ子 32 段まで、要素は 1 人 16 個まで。その人の最後のセッションが出ていくと、
+        // 置いた要素は null になる。null の presence.<sub>.<rest> は「無い」と同じで、Join の slots には載らない
         // 応答は確定した変動。同じ変動は、入っている全員（頼んだ人も）に feed でも届く
         // field は buffa の形（unison::sync::proto::SetRequestProto、value は payload のバイト列）も受け取る。
         // field に直接入っているときは、そのバイト列のまま確定する。中継は上流へ JSON で運ぶので、
@@ -68,6 +70,7 @@ protocol "field" version="0.1.0" {
                 field "value" type="json"
                 // 確定しなかった理由: "not_joined" | "stopped" | "bad_request" |
                 // "forbidden"（役がこの要素の置き換えを許さない。中継も、上流へ運ぶ前に断る） |
+                // "quota_exceeded"（audience の割り当てを超える。大きさ・数・全員の合計） |
                 // "unreachable"（中継が上流に届けられなかった。確定したかは分からず、確定していれば feed で届く）。
                 // 中継の上流が頼みの途中で切れたときは "stopped" が返ることがあり、このときも確定したかは分からない
                 field "error" type="string"

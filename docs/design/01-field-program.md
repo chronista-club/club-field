@@ -14,6 +14,7 @@
   裁定の原文にある `#` は、当時の記法のまま残す）
   入場の認可（EdDSA の `join_token` を JWKS で確かめる）、ロール（`performer` / `audience`）、認可があるときの loopback の外での
   待ち受けを足した（2026-12-26、D41〜D46、D11・D26 の改め）
+  観客の要素の割り当て（クォータ）と、出ていったときの片付けを足した（2026-12-29、D47〜D50。セキュリティ監査の F-03）
 - 仕様: [`docs/spec/01-field.md`](../spec/01-field.md)
 - モデル: 配達 [`docs/model/field.qnt`](../model/field.qnt) ／ 認可とロール [`docs/model/auth.qnt`](../model/auth.qnt)
 - コード: このレポ（`src/`、`schemas/`、`tests/`）
@@ -114,6 +115,7 @@ cargo run -- set   --field '@mako~studio' --connect '[::1]:7882' light 0.8      
 | runtime | `src/runtime.rs` | field を 1 タスクで動かす | なし |
 | relay | `src/relay.rs` | 中継（`unison::sync::Relay`）に上流の field の名札を付け、`Host` で鍵から引けるようにする | なし（預かった写しの上流への口が、ネットワークを使う） |
 | host | `src/host.rs` | field と中継の入れ物 | なし |
+| quota | `src/quota.rs` | 観客の要素の上限と、片付けの台帳（D47〜D50） | なし |
 | auth | `src/auth.rs` | `join_token` の検証（`JwksStore`）、ロール（`Role::can_set`）、入口の決まり（`AuthPolicy`） | なし（`JwksStore::from_file` だけファイル） |
 | protocol | `src/protocol.rs`、`schemas/field.kdl` | `List`（置いているものの鍵の一覧）、`Join`（名札で入る先を引き、名札の付いた状態を返す）。`Set` と `Update` は unison の部品で受け答えする。field にも中継にも同じ道で入れる | ネットワーク |
 | client | `src/client.rs` | 名札で入り、手元に `ConnectedSlave` を持つクライアント | ネットワーク |
@@ -174,6 +176,10 @@ cargo run -- set   --field '@mako~studio' --connect '[::1]:7882' light 0.8      
 | D44 | 外での待ち受け | `--jwks <PATH>` があるときだけ、loopback 以外でも待ち受ける（`field up` / `up -d` / `relay`）。JWKS は起動のときに読み、読めなければ起動しない | D11 の改め。認可なしで外に開かないのは同じ |
 | D45 | トークンの渡し方 | `watch` / `set` / `ps` と `relay` の上流は `--token <JWT>`、無ければ環境変数 `CLUB_FIELD_JOIN_TOKEN`（空は無いのと同じ）。`relay` の下流への認可は `--jwks` で、上流とは別 | 引数はほかのプロセスから見えるので、環境変数でも渡せるようにする |
 | D46 | 認可ありの常駐の確かめ方 | `up -d --jwks` は `--jwks` を絶対パスにして `ProgramArguments` に載せる。起きたことは `Join` ではなく `List` で確かめる（`0.0.0.0` / `[::]` は loopback に読み替えてつなぐ）。その前に、ポートを持っているのが起こした job の pid であることを `lsof` で見る。loopback でない特定のアドレス（LAN など）では、クライアントがつなげないので `lsof` だけで確かめ、その旨を表示する。`ps` は、`unauthorized` なら一覧に鍵があることを見て `running（認可あり…）`（無ければ `stopped`）、loopback でない `--connect` なら `分からない` と出す（どちらも exit 0） | 短命のトークンは常駐させる人の手元に無い。`List` には代が無いので、前からある別の field と見分けるのに D36 の方法が使えない |
+| D47 | 観客の割り当て | `src/quota.rs` の `Ledger`（入口ごとの台帳。IO なし）。名前 128 バイト・値 16 KiB・JSON・1 人 16 要素に加え、入れ子 32 段、1 人 64 名（空にしたものも）と、`presence.*` 全体で 4 MiB。値は `Value` に読んで詰め直し、その後でも測る。全体を数え直すのは、新しく置くときと、256 バイト刻みで大きくなるときだけ | 1 人の上限（256 KiB）だけでは、32 人で 8 MiB に届く。詰め直しで膨らむ JSON がある（`1e15` → `1000000000000000.0`）。全体の上限はフレームの半分で、残りは演者の要素のため。serde_json が読めるのは 128 段までで、`Join` の応答では値が 3 段内側に入るので、125 段の値 1 つで入る側が応答を読めなくなる（独立レビューで見つかり、実測した） |
+| D48 | 片付けは `null` | `unison::sync` に要素を消す操作が無い。`null` で置き換えて rev を進め、`FieldSnapshot::new` が `null` の観客の要素を除く（field でも中継でも `Join` の応答はここを通る） | rev を保つので、手元に古い写しを持つ Slave にも、戻ってきた人の変動が届く（消して rev 1 から始めると捨てられる）。正本には名前と `null` だけが残るので、D47 の 64 名で抑える |
+| D49 | field での片付け | `Field` が観客の `VisitorId` → `sub` を持ち、`leave` の中で片付ける。観客の `Set` は `VisitorId` を添えて頼み、もう出ていった人の頼みは `not_joined` で断る | 1 つのタスクが順に受けるので、片付けた後に置かれることがない。`Presence` の drop を通るので、切断でも同じ |
+| D50 | 中継での片付け | 上流から下流の観客は見えない（D43）ので、中継の入口も同じ台帳を持つ。片付けは上流への頼み。同じ `sub` の頼みと片付けは 1 つずつ運ぶ（`sub` ごとの lock）。届かなければ 1 秒おきに 3 回まで。`RelayHandle::stop` は残りを片付けてから離れる（3 秒まで待つ） | すぐ戻ってきた人の新しい値を、前の片付けが後から消さないように。ほかの人は待たせない |
 
 D1〜D5 は mako の承認（2026-11-22「ok」）。D6〜D13 は claude の案で、同じ承認のもとで進めた。
 D5〜D7 の見直し、D9、D14〜D21 は、2026-11-23 の mako の裁定（GO、「あとはrecommendでOK」）のもとで claude が決めた。
@@ -198,6 +204,9 @@ D29 の改め（`#` → `~`）は、mako の裁定（2026-12-26、`mem_1CiPkjSqK
 
 D41〜D46 は、mako の裁定（2026-12-26、同上）を受けて lead から渡された task（`mem_1CiPnY62M5HCX69R2WCVcY`）の仕様に沿った。
 細部（`crit` と重なった `kid` を断ること、`Debug` にトークンを出さないこと、D46 の `lsof` と、loopback でないアドレスの扱い）は claude が決めた。
+
+D47〜D50 は、セキュリティ監査（`mem_1CiU6wpZh44aDWwa29vh1c`）の F-03 を受けて lead から渡された task（`mem_1CiUUGvcZG9h8iWxrzUpee`）の仕様
+（128 バイト・16 KiB・JSON・16 要素・最後のセッションでの片付け）に沿った。細部（64 名、入れ子の 32 段、全体の 4 MiB、`null` での片付け、中継の順番と止まるときの片付け）は claude が決めた。
 
 D2 と D3 は、当初 `chronista.club` レポの `field/` に置く案で承認され、そのとおり実装した。
 その後「ポータルとサーバが同居している」ことから、マージ前に別レポへ移すと mako が決め、
@@ -225,7 +234,7 @@ chronista-club の決まり（2026-05-15）に合わせている。
 | `Join`（request） | presence | 入る人 → field | `owner`、`name`、`join_token`（認可のある入口だけ。無ければ JSON に現れない。D41） |
 | `Join` の応答 | presence | field → 入る人 | その時点の状態（名札と要素）。入れなかったら `error`（認可で断れば `unauthorized`） |
 | `Set`（request） | presence | 入った人 → field | `slot`、`value`（JSON）。buffa の形（`SetRequestProto` の `slot`、`payload`）でも受け取る。field に直接入っていればそのバイト列のまま確定し、中継に入っていれば上流へ JSON で運ぶ（D18） |
-| `Set` の応答 | presence | field → 頼んだ人 | 確定した変動 `(life, slot, rev, value)`（JSON）。確定しなかったら `error`（役が許さない要素なら `forbidden`） |
+| `Set` の応答 | presence | field → 頼んだ人 | 確定した変動 `(life, slot, rev, value)`（JSON）。確定しなかったら `error`（役が許さない要素なら `forbidden`、観客の割り当てを超えれば `quota_exceeded`。D47） |
 | `Update`（event） | feed | field → 入っている人 | 要素 1 つぶんの変動。wire は buffa の `SlotUpdateProto`（`life`、`slot`、`rev`、`payload`）。値のバイト列の中身は変えない |
 | channel を閉じる | presence | どちらからでも | 入る人が閉じる = 出ていく。field が閉じる = 止まった（feed も閉じる） |
 
@@ -340,7 +349,8 @@ cargo test
 | protocol | `src/protocol.rs` | 3 | トークンの無い `Join` の JSON は前と同じで、`Debug` にトークンが出ない、スキーマ（`schemas/field.kdl`）の名前が unison の運び方の名前（`Join` / `Set` / `Update`）と `List` と同じ、field の断りが `bad_request` / `stopped` に読み替わる |
 | 常駐の計算 | `src/service.rs` | 14 | `--jwks` を `ProgramArguments` に載せる、`0.0.0.0` / `[::]` を loopback に読み替える、本番と試験用ラベルの置き場（D37）、`club.chronista.field` の外のラベル・使えない文字・相対の置き場は断る、本番のラベルのまま置き場だけを差し替えるのは断る、試験用ラベルは本番のポートと本当の `HOME` を断る（本番のラベルは見ない）、`ProgramArguments` は退避した実行ファイルのフォアグラウンドの `up`（`-d` を付けない）、plist は `KeepAlive = { SuccessfulExit = false }` で文字をエスケープする、`launchctl print` は一段目だけを読む（入れ子の `state` / `pid` を拾わない）、退避は一時ファイルから rename（inode が変わる・0o755・一時ファイルが残らない・同じファイルなら写さない）、ログの最後の行。どの OS でも動く |
 | コマンド | `src/main.rs` | 14 | 要素の表示で改行や制御文字を逃がし、長い行を切る、`--jwks` が無ければ外の待ち受けを断り、あれば許し、読めない JWKS では loopback でも断る、`--jwks` / `--token` を取るコマンド、引数なしの `field up` は `~hq` を `[::1]:7879` で、`up -d` / `--detach`・`ps`（`--field` を省くと指定なし @ `[::1]:7879`、旧い指定・`--field` も通る）・`down`・`remove` / `rm` が読める、`--field` は何度でも（同じアドレスは断る）、旧い `--owner` / `--name` も通る（`--name` だけなら持ち主は空）、混ぜた指定・`--owner` だけ・鍵にならない指定は断る、`watch` / `set` / `relay` は省くと指定なし（一覧を聞く）、一覧から選ぶ（1 つならそれ、無い・複数なら一覧を添えて断る）、複数の field のときの `--set` と標準入力の形、旧い記法（`#`）の `<TARGET>` は案内して断る（D30、D31、D38〜D40） |
-| 結合 | `tests/presence.rs` | 38 | 本物の QUIC。**認可**: トークンが無い・壊れている・別の鍵・別の field・期限切れはどれも `unauthorized`（一覧には答える）、演者 2 セッションが互いの置き換えを受け取る、観客は変動を受け取り、自分の要素だけ確定してほかは `forbidden` で正本が変わらない、演者の資格で上流に入った中継でも、下流の観客の `forbidden` は中継で返る。**List**: 空・`~hq` 1 つ・field と中継の混在（持ち主 → 名前の順）を `FieldSlave::list` でも生の JSON（`{"fields":[{"owner":…,"name":…}]}`）でも確かめる、一覧の後に入っている人はいない、field でないサーバには `Network` で失敗してつながりを残さない、同じ presence で `List` → `Join` → `Set` → `List` → `Set` が通る（Lnx / Ladyland / DarkNight の入り方）。**手元の field**: 持ち主が空の `~studio` に Join・Set・中継が通り、`@mako~studio` とは別物。名前が空の `Join` は `no_such_field`。入る → 状態、Origin の変動が Slave に届く、Slave からの頼みが確定して他の Slave にも届く、何人もが入り混じって置き換えても全員が揃う、遅い利用者でも Slave は最新、QUIC の Slave を中継にする、出ていく、止まる、別々の field、断られる頼み、1 つの Slave から 3000 の頼みを一度に出しても全部確定する、feed を受け取らないクライアントは外される、入るのに失敗してもつながりが残らない。**QUIC の中継**（`Origin ──QUIC──▶ Relay ──QUIC──▶ Leaf`）: Origin の変動が Leaf に届く、Leaf の頼みが Origin で確定して中継・別の Leaf・直結の Slave に揃う、何人もが入り混じって置き換えても揃う、Leaf が出ていっても残りは動く、中継が止まるとその下流だけ外れる、Origin が止まると中継にも下流にも伝わり入れなくなる、3 段（`Origin → Relay 1 → Relay 2 → Leaf`）で上り下りが通る、上流の返事を待つ頼みがあってもほかの Leaf は入れて頼め、中継は空の要素名を上流へ運ばずに断り、中継を止めると返事待ちの頼みも終わる（`slow` にだけ返事をしない偽の上流で）。**値のバイト列**: 持ち主が置き換えた protobuf と JSON でないバイト列が、feed を通って直結の Slave にも中継を経た Leaf にもそのまま届き、`with_slot` + `decode_view` で読める。presence に buffa の形で届いた `Set` の値が、JSON に戻されずにそのまま正本になり、ほかの人にも feed でそのまま届く（`protocol` の `set` を JSON の往復に戻すと落ちることを確かめた）。`set(Value)` が作る詰めた JSON は、`Join` の応答と `Set` の頼み・応答（JSON の道）を通っても正本とバイト単位で同じ（JSON を整形して書く形に変えると落ちることを確かめた） |
+| quota | `src/quota.rs` | 5 | 値の詰め直しと大きさ・名前の境界、空とみなすのは `presence.<sub>.<rest>` の `null` だけ、1 人の要素と名前の上限、ほかの入口から置かれた要素も数える、最後の退室と場所の戻し |
+| 結合 | `tests/presence.rs` | 44 | 本物の QUIC。**観客の割り当て**（D47〜D50）: 5 MiB の JSON でない値・詰めると膨らむ JSON・16 KiB 超・深い入れ子・長い名前・17 個めを断る、40 人が全体の上限まで埋めても演者も観客も入れる、最後のタブが出ていくと片付いて後から入った人には見えず、戻ってきた人の変動は全員に届く、中継でも同じで、すぐ戻った人の値は消えず、中継が止まるときも片付く。**認可**: トークンが無い・壊れている・別の鍵・別の field・期限切れはどれも `unauthorized`（一覧には答える）、演者 2 セッションが互いの置き換えを受け取る、観客は変動を受け取り、自分の要素だけ確定してほかは `forbidden` で正本が変わらない、演者の資格で上流に入った中継でも、下流の観客の `forbidden` は中継で返る。**List**: 空・`~hq` 1 つ・field と中継の混在（持ち主 → 名前の順）を `FieldSlave::list` でも生の JSON（`{"fields":[{"owner":…,"name":…}]}`）でも確かめる、一覧の後に入っている人はいない、field でないサーバには `Network` で失敗してつながりを残さない、同じ presence で `List` → `Join` → `Set` → `List` → `Set` が通る（Lnx / Ladyland / DarkNight の入り方）。**手元の field**: 持ち主が空の `~studio` に Join・Set・中継が通り、`@mako~studio` とは別物。名前が空の `Join` は `no_such_field`。入る → 状態、Origin の変動が Slave に届く、Slave からの頼みが確定して他の Slave にも届く、何人もが入り混じって置き換えても全員が揃う、遅い利用者でも Slave は最新、QUIC の Slave を中継にする、出ていく、止まる、別々の field、断られる頼み、1 つの Slave から 3000 の頼みを一度に出しても全部確定する、feed を受け取らないクライアントは外される、入るのに失敗してもつながりが残らない。**QUIC の中継**（`Origin ──QUIC──▶ Relay ──QUIC──▶ Leaf`）: Origin の変動が Leaf に届く、Leaf の頼みが Origin で確定して中継・別の Leaf・直結の Slave に揃う、何人もが入り混じって置き換えても揃う、Leaf が出ていっても残りは動く、中継が止まるとその下流だけ外れる、Origin が止まると中継にも下流にも伝わり入れなくなる、3 段（`Origin → Relay 1 → Relay 2 → Leaf`）で上り下りが通る、上流の返事を待つ頼みがあってもほかの Leaf は入れて頼め、中継は空の要素名を上流へ運ばずに断り、中継を止めると返事待ちの頼みも終わる（`slow` にだけ返事をしない偽の上流で）。**値のバイト列**: 持ち主が置き換えた protobuf と JSON でないバイト列が、feed を通って直結の Slave にも中継を経た Leaf にもそのまま届き、`with_slot` + `decode_view` で読める。presence に buffa の形で届いた `Set` の値が、JSON に戻されずにそのまま正本になり、ほかの人にも feed でそのまま届く（`protocol` の `set` を JSON の往復に戻すと落ちることを確かめた）。`set(Value)` が作る詰めた JSON は、`Join` の応答と `Set` の頼み・応答（JSON の道）を通っても正本とバイト単位で同じ（JSON を整形して書く形に変えると落ちることを確かめた） |
 | 常駐 | `tests/daemon.rs`（Unix） | 9 | **認可**: 外の待ち受けは `--jwks` が無い・読めないと断る、`0.0.0.0` で待ち受けた `up --jwks` に `ps`（トークンなしは「認可あり」、ありは中身）・`set`（引数と環境変数）・`relay`（上流 `--token`、下流 `--jwks`）が通る、置いていない field を `ps` が `running` と言わない、1 MB の名札で断られ続けてもログが太らない。本物の `field` コマンドを動かす。引数なしの `up` は `~hq` で、標準入力が `/dev/null`（すぐ閉じる）でも終わらず、QUIC で `~hq` に入って頼める、SIGTERM で「止める」と出して exit 0 で終わる。1 プロセスで `~studio` と `@mako~live` を動かし、`--set "<TARGET> …"` が指した field にだけ入る。`--field` なしの `field relay` が上流の `~hq` を中継し、SIGTERM で exit 0。`--field` なしの `set` / `watch` / `ps` が、ただ 1 つの `~hq` に入る・表示する。field が 2 つなら `set` / `watch` / `relay` は一覧を添えて断り、`--field` で選べば入れ、`ps` は 2 つとも順に表示する。誰も待ち受けていなければ `ps` は `stopped` で exit 0、`set` は「聞けない」で失敗する（3 秒で諦める） |
 | ライフサイクル | `tests/service.rs`（Unix） | 3（ほかの OS では 2） | **macOS の認可あり**: `up -d --jwks` を `[::]` で。前から別の field がポートを持っていれば失敗して何も残さない、トークンなしで起きたと確かめて返る、plist の `--jwks` は絶対パス。試験用ラベルで本番のポート・本当の `HOME` の `up -d` は断り、何も置かない（どの Unix でも）。**macOS**: 本物の launchd に、一意な試験用ラベル・一時ディレクトリ・空いているポートで `up -d` → QUIC で入って頼む → `ps`（running、要素 2 個）→ `down`（plist は外れ、実行ファイルとログは残り、入れない）→ `ps`（stopped でも exit 0）→ `down` をもう一度（冪等）→ `up -d` → `rm`（plist・実行ファイル・ログが消える）→ `remove` をもう一度（冪等）。panic しても Drop で `bootout` して置き場を消す。**ほかの OS**: `up -d` / `down` / `remove` / `rm` は断り、`ps` は `stopped` で exit 0 |
 
@@ -461,7 +471,15 @@ JSON と見なされて `bad_request` で断られる（moody-blues のレビュ
 - **外で待ち受けるときの証明書は、club-unison の既定（自己署名）のまま**: 入る側が証明書を確かめなければ、間に入った者に
   `join_token` を読まれ、期限まで使い回される。トークンを 1 回限りにするしくみ（`jti`）は無い
 - **入った後は確かめ直さない**: 期限が切れても、Hub で権利を取り消しても、つながっている間は続く
-- **観客の要素は減らない**: `presence.<sub>.*` は、観客が出ていっても field が止まるまで残り、1 人が作れる数にも上限が無い
+- **片付けた要素の名前は残る**: 正本には名前と `null` が field の止まるまで残る（1 人 64 名まで。`Join` の応答には載らない）。
+  違う `sub` のトークンの数だけ増えるので、Hub が Guest の `sub` を出す数に左右される。無くすには `unison::sync` に消す操作が要る
+- **中継が不意に切れると片付かない**: 中継のプロセスが落ちる・上流とのつながりが切れると、下流の観客の要素が上流に残る
+  （上流からは、演者である中継が置いたものに見える）。大きさは全体の上限（4 MiB）に数えられるので `Join` は塞がないが、
+  その分だけ観客が置ける場所が減る。同じ人がその要素をまた置いて出ていけば片付く
+- **同じ人が field と中継の両方から入ると**: セッションは入口ごとに数えるので、両方から同じ要素を置いていると、
+  片方の退室でその要素が空になる（次に置き換えれば戻る）
+- **全体の上限は、中継をまたぐと厳密ではない**: 複数の入口で同時に運んでいる途中のぶんは、互いに見えない
+- **演者は限らない**: 演者が大きな要素を置けば、いまも `Join` の応答がフレームに収まらなくなる
 - **観客の変動もログに残る**: `up` / `relay` は変動を 1 行ずつ表示し、常駐ではログのファイルに入る。1 行は 300 文字までに切り、
   名前の制御文字は逃がすが、行の数は抑えていない
 - **`--jwks` の無い中継は資格を貸す**: 上流に演者のトークンで入った `field relay` を `--jwks` なしで立てると、同じマシンの
@@ -479,7 +497,7 @@ JSON と見なされて `bad_request` で断られる（moody-blues のレビュ
 | 要素ごとの道 | 要素ごとに `feed` を分ける・優先度をつける。合流の決まり（D15）はそのまま使える |
 | 公開鍵の取り直し | Hub の JWKS を取りに行き、`JwksStore::replace_from_json` で差し替える（CF3） |
 | 外とつなぐ証明書 | 外で待ち受ける field の証明書と、入る側の検証（「認可の限り」） |
-| 観客の要素の片付け | 出ていった観客の `presence.<sub>.*` を消す、1 人あたりの数を抑える |
+| 要素を消す操作 | `unison::sync` に足し、片付けた観客の要素を名前ごと消す。中継が不意に切れたときの、上流での片付けも（「認可の限り」） |
 | クラウドに置く | 同じプログラムを置く。証明書が先に要る |
 | ポート番号 | 台帳で正式に取る |
 | ほかの OS の常駐 | `up -d` / `down` / `remove` を systemd のユーザーユニットでも。いまは macOS の launchd だけ（D37） |

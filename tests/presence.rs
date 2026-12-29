@@ -1558,3 +1558,310 @@ async fn relay_does_not_lend_its_role_to_the_audience() {
     relay_server.shutdown().await;
     origin_server.shutdown().await;
 }
+
+// ── 観客の割り当て（クォータ）と、出ていったときの回収（F-03） ─────────
+
+async fn assert_refused(slave: &Slave, slot: &str, value: Value, reason: &str) {
+    assert_eq!(
+        within("断られる", slave.set(slot, value)).await,
+        Err(SyncError::Refused(reason.into())),
+        "{slot}"
+    );
+}
+
+/// 正本の状態（`Join` の応答と同じもの）にある、観客の要素
+async fn presence_slots(field: &field::runtime::FieldHandle) -> Vec<String> {
+    let slots = field.status().await.unwrap().snapshot.slots;
+    slots
+        .into_keys()
+        .filter(|slot| slot.starts_with("presence."))
+        .collect()
+}
+
+async fn until_presence(field: &field::runtime::FieldHandle, expected: &[&str]) {
+    within(&format!("観客の要素が {expected:?} になる"), async {
+        while presence_slots(field).await != expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// 監査 F-03 の条件 A: buffa の形で、JSON でない 5 MiB を頼む
+#[tokio::test]
+async fn audience_binary_payload_is_refused_and_joins_survive() {
+    let issuer = Issuer::new("k1");
+    let (host, server) = start_guarded(&issuer).await;
+    let field = host.create(mako_studio(), Place::Local, 1).unwrap();
+
+    let client = unison::ProtocolClient::insecure_localhost().unwrap();
+    let feed = FeedAcceptor::register(&client, FEED).await;
+    within("つなぐ", client.connect(&server.local_addr().to_string()))
+        .await
+        .unwrap();
+    let channel = within("開く", client.open_channel(PRESENCE)).await.unwrap();
+    let request = JoinRequest {
+        owner: "mako".into(),
+        name: "studio".into(),
+        join_token: Some(issuer.admit(STUDIO, "audience", "gst_eve")),
+    };
+    let joined: JoinReply = within("入る", channel.request(JOIN, &request))
+        .await
+        .unwrap();
+    assert!(matches!(joined, JoinReply::Joined(_)), "{joined:?}");
+    let _feed = feed.wait(PATIENCE).await.expect("feed が開かれない");
+
+    for (payload, reason) in [
+        (vec![0xff; 5 * 1024 * 1024], "quota_exceeded"),
+        (RAW.to_vec(), "bad_request"),
+        // 詰め直すと膨らむ JSON（`1e15` → `1000000000000000.0`）
+        (
+            format!("[{}1]", "1e15,".repeat(3000)).into_bytes(),
+            "quota_exceeded",
+        ),
+    ] {
+        let request = SetRequest::from_bytes("presence.gst_eve.bin", payload);
+        let wire =
+            <SetRequest as unison::codec::Encodable<unison::codec::ProtoCodec>>::encode(&request)
+                .unwrap();
+        let reply: SetReply = within("頼む", channel.request(SET, &ProtoSet(wire)))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&reply, SetReply::Refused { error } if error == reason),
+            "{reason}"
+        );
+    }
+    assert!(field.status().await.unwrap().snapshot.slots.is_empty());
+
+    join_as(&server, &issuer, "performer", "usr_mako").await;
+    join_as(&server, &issuer, "audience", "usr_alice").await;
+    let _ = client.disconnect().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn audience_quota_limits_size_name_and_count() {
+    let issuer = Issuer::new("k1");
+    let (host, server) = start_guarded(&issuer).await;
+    let field = host.create(mako_studio(), Place::Local, 1).unwrap();
+    let alice = join_as(&server, &issuer, "audience", "usr_alice").await;
+    let second_tab = join_as(&server, &issuer, "audience", "usr_alice").await;
+
+    let big = json!("x".repeat(16 * 1024));
+    assert_refused(
+        &alice,
+        "presence.usr_alice.big",
+        big.clone(),
+        "quota_exceeded",
+    )
+    .await;
+    let long = format!("presence.usr_alice.{}", "n".repeat(128));
+    assert_refused(&alice, &long, json!(1), "bad_request").await;
+
+    for i in 0..16 {
+        alice
+            .set(&format!("presence.usr_alice.{i}"), json!(i))
+            .await
+            .unwrap();
+    }
+    // 数は sub ごと。別のタブからでも超えられない
+    for tab in [&alice, &second_tab] {
+        assert_refused(tab, "presence.usr_alice.more", json!(1), "quota_exceeded").await;
+        // 今ある要素の上書きは通る
+        tab.set("presence.usr_alice.0", json!("again"))
+            .await
+            .unwrap();
+    }
+    // 自分で空（null）にすれば、その分だけ新しく置ける
+    alice
+        .set("presence.usr_alice.1", json!(null))
+        .await
+        .unwrap();
+    alice
+        .set("presence.usr_alice.more", json!(1))
+        .await
+        .unwrap();
+    assert_eq!(presence_slots(&field).await.len(), 16);
+
+    // 演者は縛られない
+    let mako = join_as(&server, &issuer, "performer", "usr_mako").await;
+    mako.set("sound.wave", big.clone()).await.unwrap();
+    mako.set("presence.usr_alice.seat", big).await.unwrap();
+
+    server.shutdown().await;
+}
+
+/// 入れ子の深い値は、`Join` の応答の中で serde_json の読める深さ（128）を超え、入る側が読めなくなる
+#[tokio::test]
+async fn deeply_nested_audience_value_never_blocks_joins() {
+    let issuer = Issuer::new("k1");
+    let (host, server) = start_guarded(&issuer).await;
+    host.create(mako_studio(), Place::Local, 1).unwrap();
+    let eve = join_as(&server, &issuer, "audience", "gst_eve").await;
+    let nested = |depth: usize| (0..depth).fold(json!(1), |inner, _| json!([inner]));
+
+    for depth in [126, 125, 33] {
+        let slot = format!("presence.gst_eve.{depth}");
+        let set = within("頼む", eve.set(&slot, nested(depth))).await;
+        join_as(&server, &issuer, "performer", "usr_mako").await;
+        assert_eq!(
+            set,
+            Err(SyncError::Refused("bad_request".into())),
+            "{depth}"
+        );
+    }
+    eve.set("presence.gst_eve.ok", nested(32)).await.unwrap();
+    join_as(&server, &issuer, "performer", "usr_mako").await;
+
+    server.shutdown().await;
+}
+
+/// 監査 F-03 の条件 B を大勢でやっても、`Join` の応答は 1 フレームに収まり続ける
+#[tokio::test]
+async fn crowd_filling_the_budget_never_blocks_joins() {
+    let issuer = Issuer::new("k1");
+    let (host, server) = start_guarded(&issuer).await;
+    host.create(mako_studio(), Place::Local, 1).unwrap();
+    let value = json!("x".repeat(16 * 1024 - 2));
+
+    let mut crowd = Vec::new();
+    let mut refused = 0;
+    for person in 0..40 {
+        let sub = format!("gst_{person}");
+        let guest = join_as(&server, &issuer, "audience", &sub).await;
+        for i in 0..16 {
+            match guest
+                .set(&format!("presence.{sub}.{i}"), value.clone())
+                .await
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    assert_eq!(error, SyncError::Refused("quota_exceeded".into()));
+                    refused += 1;
+                    break;
+                }
+            }
+        }
+        crowd.push(guest);
+    }
+    assert!(refused > 0, "全体の上限に届いていない");
+    join_as(&server, &issuer, "performer", "usr_mako").await;
+    join_as(&server, &issuer, "audience", "usr_alice").await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn last_session_leaving_reclaims_its_presence() {
+    let issuer = Issuer::new("k1");
+    let (host, server) = start_guarded(&issuer).await;
+    let field = host.create(mako_studio(), Place::Local, 1).unwrap();
+    let mut mako = join_as(&server, &issuer, "performer", "usr_mako").await;
+    let bob = join_as(&server, &issuer, "audience", "gst_bob").await;
+    let first = join_as(&server, &issuer, "audience", "usr_alice").await;
+    let second = join_as(&server, &issuer, "audience", "usr_alice").await;
+
+    mako.set("sound.pulse", json!(1)).await.unwrap();
+    bob.set("presence.gst_bob.pos", json!(1)).await.unwrap();
+    first.set("presence.usr_alice.a", json!(1)).await.unwrap();
+    second.set("presence.usr_alice.b", json!(1)).await.unwrap();
+    until_value(&mut mako, "presence.usr_alice.b", json!(1)).await;
+
+    // 同じ人のもう 1 つのタブが残っている間は、残る
+    first.leave().await;
+    until_visitors(&field, 3).await;
+    assert_eq!(presence_slots(&field).await.len(), 3);
+
+    second.leave().await;
+    until_presence(&field, &["presence.gst_bob.pos"]).await;
+    // 入っている人には、空（null）になった変動が届く
+    until_value(&mut mako, "presence.usr_alice.a", json!(null)).await;
+    until_value(&mut mako, "presence.usr_alice.b", json!(null)).await;
+    assert_eq!(
+        field.status().await.unwrap().snapshot.slots["sound.pulse"],
+        state(1, json!(1))
+    );
+
+    // 後から入った人の状態には、鍵ごと無い。戻ってきた人の変動は、新しい rev で全員に届く
+    let mut late = join_as(&server, &issuer, "audience", "usr_late").await;
+    assert_eq!(late.get("presence.usr_alice.a"), None);
+    let back = join_as(&server, &issuer, "audience", "usr_alice").await;
+    back.set("presence.usr_alice.a", json!(2)).await.unwrap();
+    until_value(&mut late, "presence.usr_alice.a", json!(2)).await;
+    until_value(&mut mako, "presence.usr_alice.a", json!(2)).await;
+
+    server.shutdown().await;
+}
+
+/// 上流からは下流の観客が見えないので、割り当ても回収も中継の入口が受け持つ
+#[tokio::test]
+async fn relay_enforces_quota_and_reclaims_upstream() {
+    let issuer = Issuer::new("k1");
+    let (host, origin_server) = start_guarded(&issuer).await;
+    let field = host.create(mako_studio(), Place::Local, 1).unwrap();
+    let upstream = join_as(&origin_server, &issuer, "performer", "svc_relay").await;
+    let relay_host = Arc::new(Host::new());
+    let relay = relay_host.relay(upstream).unwrap();
+    let relay_server = FieldServer::start_with_auth(relay_host, "[::1]:0", policy(&issuer))
+        .await
+        .unwrap();
+
+    let first = join_as(&relay_server, &issuer, "audience", "usr_alice").await;
+    let second = join_as(&relay_server, &issuer, "audience", "usr_alice").await;
+    let bob = join_as(&relay_server, &issuer, "audience", "gst_bob").await;
+    let performer = join_as(&relay_server, &issuer, "performer", "usr_mako").await;
+    performer.set("vision.cue", json!(1)).await.unwrap();
+
+    let big = json!("x".repeat(16 * 1024));
+    assert_refused(&first, "presence.usr_alice.big", big, "quota_exceeded").await;
+    for i in 0..16 {
+        let tab = if i % 2 == 0 { &first } else { &second };
+        tab.set(&format!("presence.usr_alice.{i}"), json!(i))
+            .await
+            .unwrap();
+    }
+    assert_refused(
+        &first,
+        "presence.usr_alice.more",
+        json!(1),
+        "quota_exceeded",
+    )
+    .await;
+    bob.set("presence.gst_bob.pos", json!(1)).await.unwrap();
+    assert_eq!(presence_slots(&field).await.len(), 17);
+
+    first.leave().await;
+    second.set("presence.usr_alice.0", json!(9)).await.unwrap();
+    assert_eq!(presence_slots(&field).await.len(), 17);
+    second.leave().await;
+    until_presence(&field, &["presence.gst_bob.pos"]).await;
+    let late = join_as(&relay_server, &issuer, "audience", "usr_late").await;
+    assert_eq!(late.get("presence.usr_alice.0"), None);
+
+    // すぐ戻ってきた人の新しい値を、前の回収が消すことはない
+    for round in 0..20 {
+        let back = join_as(&relay_server, &issuer, "audience", "usr_alice").await;
+        back.set("presence.usr_alice.0", json!(round))
+            .await
+            .unwrap();
+        let again = join_as(&relay_server, &issuer, "audience", "usr_alice").await;
+        assert_eq!(
+            field.status().await.unwrap().snapshot.slots["presence.usr_alice.0"].value(),
+            json!(round)
+        );
+        drop((back, again));
+    }
+    until_presence(&field, &["presence.gst_bob.pos"]).await;
+
+    // 中継が止まるときは、下流の観客の要素を片付けてから上流を離れる
+    within("中継を止める", relay.stop()).await;
+    until_presence(&field, &[]).await;
+    assert_eq!(
+        field.status().await.unwrap().snapshot.slots["vision.cue"],
+        state(1, json!(1))
+    );
+
+    relay_server.shutdown().await;
+    origin_server.shutdown().await;
+}

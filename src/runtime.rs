@@ -29,6 +29,8 @@ pub struct FieldStatus {
 
 enum Command {
     Join {
+        /// 観客なら、その `sub`
+        audience: Option<String>,
         reply: oneshot::Sender<Result<(FieldSnapshot, Presence), FieldError>>,
     },
     Leave {
@@ -37,6 +39,8 @@ enum Command {
     Set {
         slot: String,
         payload: Bytes,
+        /// 観客の頼みなら、頼んだ人
+        audience: Option<VisitorId>,
         reply: oneshot::Sender<Result<SlotUpdate, FieldError>>,
     },
     Observe {
@@ -98,9 +102,24 @@ impl FieldHandle {
 
     /// 入る。入った時点の状態と、入っていること（以後の変動）を受け取る
     pub async fn join(&self) -> Result<(FieldSnapshot, Presence), FieldError> {
+        self.enter(None).await
+    }
+
+    /// 観客として入る（[`Field::join_as_audience`]）
+    pub async fn join_as_audience(
+        &self,
+        sub: impl Into<String>,
+    ) -> Result<(FieldSnapshot, Presence), FieldError> {
+        self.enter(Some(sub.into())).await
+    }
+
+    async fn enter(
+        &self,
+        audience: Option<String>,
+    ) -> Result<(FieldSnapshot, Presence), FieldError> {
         let (reply, answer) = oneshot::channel();
         self.commands
-            .send(Command::Join { reply })
+            .send(Command::Join { audience, reply })
             .map_err(|_| FieldError::Stopped)?;
         answer.await.map_err(|_| FieldError::Stopped)?
     }
@@ -112,11 +131,32 @@ impl FieldHandle {
         slot: impl Into<String>,
         payload: impl Into<Bytes>,
     ) -> Result<SlotUpdate, FieldError> {
+        self.replace(slot.into(), payload.into(), None).await
+    }
+
+    /// 観客（[`FieldHandle::join_as_audience`] で入った人）が置き換える（[`Field::set_as_audience`]）
+    pub async fn set_as_audience(
+        &self,
+        visitor: VisitorId,
+        slot: impl Into<String>,
+        payload: impl Into<Bytes>,
+    ) -> Result<SlotUpdate, FieldError> {
+        self.replace(slot.into(), payload.into(), Some(visitor))
+            .await
+    }
+
+    async fn replace(
+        &self,
+        slot: String,
+        payload: Bytes,
+        audience: Option<VisitorId>,
+    ) -> Result<SlotUpdate, FieldError> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Command::Set {
-                slot: slot.into(),
-                payload: payload.into(),
+                slot,
+                payload,
+                audience,
                 reply,
             })
             .map_err(|_| FieldError::Stopped)?;
@@ -168,7 +208,7 @@ pub fn spawn_field(mut field: Field) -> FieldHandle {
 
         loop {
             match inbox.recv().await {
-                Some(Command::Join { reply }) => {
+                Some(Command::Join { audience, reply }) => {
                     let visitor = VisitorId(next_visitor);
                     next_visitor += 1;
                     // 口がもう無いなら、field は畳まれる途中
@@ -177,7 +217,11 @@ pub fn spawn_field(mut field: Field) -> FieldHandle {
                         continue;
                     };
                     let info = field.info();
-                    let answer = field.join(visitor).map(|(snapshot, updates)| {
+                    let joined = match audience {
+                        Some(sub) => field.join_as_audience(visitor, &sub),
+                        None => field.join(visitor),
+                    };
+                    let answer = joined.map(|(snapshot, updates)| {
                         let presence = Presence {
                             visitor,
                             info,
@@ -196,9 +240,13 @@ pub fn spawn_field(mut field: Field) -> FieldHandle {
                 Some(Command::Set {
                     slot,
                     payload,
+                    audience,
                     reply,
                 }) => {
-                    let _ = reply.send(field.set_bytes(&slot, payload));
+                    let _ = reply.send(match audience {
+                        Some(visitor) => field.set_as_audience(visitor, &slot, &payload),
+                        None => field.set_bytes(&slot, payload),
+                    });
                 }
                 Some(Command::Observe { reply }) => {
                     let _ = reply.send(field.observe());

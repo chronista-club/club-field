@@ -14,15 +14,29 @@
 //! - 上流が止まる・切れる: 中継の Slave が閉じ、下流の購読が終わる。下流は外れ、以後は入れない
 //! - 中継が止まる（[`RelayHandle::stop`]）: 写しを手放して上流から出ていく。下流も同じく外れる
 //!
+//! 下流の観客の割り当て（[`crate::quota`]）と、出ていったときの片付けも、中継が受け持つ
+//! （[`RelayHandle::enter_audience`]）。片付けは、上流へ `null` での置き換えを頼むこと。
+//! 中継が不意に切れたとき（プロセスが落ちるなど）は頼めず、上流に残る。
+//!
 //! 頼みを運ぶ間、lock は握らない（`Relay` の作り）。上流の返事を待っている頼みがあっても、
 //! ほかの下流の「入る」「頼む」は待たされない。
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::Value;
 
 use crate::client::FieldSlave;
 use crate::core::{FieldError, FieldInfo, FieldKey, FieldSnapshot, json_payload};
+use crate::quota::{self, Ledger};
 use crate::sync::{Relay, SlotUpdate, Subscription, SyncError};
+
+/// 止まる前に、下流の観客の要素を片付けるのを待つ長さ
+const RECLAIM_PATIENCE: Duration = Duration::from_secs(3);
+/// 上流に届かなかった片付けを頼み直す回数と間隔
+const RECLAIM_TRIES: usize = 3;
+const RECLAIM_RETRY: Duration = Duration::from_secs(1);
 
 /// 中継を通して入っている、ということ。手放す（drop する）と出ていく
 pub use crate::sync::RelayPresence;
@@ -33,6 +47,15 @@ pub struct RelayHandle {
     key: FieldKey,
     info: FieldInfo,
     relay: Relay,
+    door: Arc<Mutex<Door>>,
+}
+
+/// 下流の観客の出入り
+#[derive(Default)]
+struct Door {
+    ledger: Ledger,
+    /// 止まる途中。片付けた後に置かれないよう、観客の頼みを断る
+    closing: bool,
 }
 
 impl RelayHandle {
@@ -49,6 +72,7 @@ impl RelayHandle {
             key: FieldKey::new(info.owner.clone(), info.name.clone()),
             info,
             relay,
+            door: Arc::default(),
         }
     }
 
@@ -113,9 +137,134 @@ impl RelayHandle {
     }
 
     /// 止める: 写しを手放して上流から出ていく（つながりを閉じ終えるまで待つ）。
-    /// 中継を通して入っていた人は全員外れる。すでに止めていれば何もしない
+    /// 中継を通して入っていた人は全員外れる。すでに止めていれば何もしない。
+    /// 下流の観客が置いた要素は、出ていく前に片付ける（上流が応えなければ、少し待って諦める）
     pub async fn stop(&self) {
+        let subs = {
+            let mut door = self.door();
+            door.closing = true;
+            door.ledger.subs()
+        };
+        let mut reclaims = tokio::task::JoinSet::new();
+        for sub in subs {
+            let relay = self.clone();
+            reclaims.spawn(async move { relay.reclaim(&sub).await });
+        }
+        let all = async { while reclaims.join_next().await.is_some() {} };
+        if tokio::time::timeout(RECLAIM_PATIENCE, all).await.is_err() {
+            tracing::warn!("中継 {}: 観客の要素を片付けきれずに止まる", self.key);
+        }
         self.relay.stop().await;
+    }
+
+    /// 下流が観客として入った。手放す（drop する）と出ていき、その人の最後のセッションなら片付ける
+    pub fn enter_audience(&self, sub: &str) -> RelayAudience {
+        self.door().ledger.enter(sub);
+        RelayAudience {
+            relay: self.clone(),
+            sub: sub.to_owned(),
+        }
+    }
+
+    fn door(&self) -> MutexGuard<'_, Door> {
+        self.door.lock().expect("中継の台帳の lock が壊れている")
+    }
+
+    /// 片付ける: この中継から `sub` が置いた要素を、上流で空にする。
+    /// その人が戻ってきていれば（止まる途中でなければ）何もしない
+    async fn reclaim(&self, sub: &str) {
+        for attempt in 0..RECLAIM_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(RECLAIM_RETRY).await;
+            }
+            let Some(turn) = self.door().ledger.turn(sub) else {
+                return;
+            };
+            // 運んでいる途中の頼みが済んでから。片付けている間、戻ってきた人の頼みは待つ
+            let _turn = turn.lock().await;
+            let slots = {
+                let door = self.door();
+                if door.ledger.is_present(sub) && !door.closing {
+                    return;
+                }
+                door.ledger.held(sub)
+            };
+            let mut unreachable = false;
+            for slot in slots {
+                let vacated = self.relay.set_bytes(&*slot, quota::empty_payload()).await;
+                match vacated {
+                    Err(error) if may_be_undelivered(&error) => {
+                        tracing::warn!("中継 {}: 片付けが上流に届かない: {error}", self.key);
+                        unreachable = true;
+                        break;
+                    }
+                    // 断られた・上流が止まったなら、頼み直しても変わらない
+                    _ => self.door().ledger.vacate(sub, &slot),
+                }
+            }
+            if !unreachable {
+                self.door().ledger.forget(sub);
+                return;
+            }
+        }
+    }
+}
+
+/// Origin に届いたか分からないか。中継の中継では、上の段で届かなかったことが断りの形で返る
+fn may_be_undelivered(error: &SyncError) -> bool {
+    match error {
+        SyncError::Unreachable(_) => true,
+        SyncError::Refused(reason) => reason == "unreachable",
+        SyncError::Closed => false,
+    }
+}
+
+/// 観客が中継を通して入っている、ということ
+pub struct RelayAudience {
+    relay: RelayHandle,
+    sub: String,
+}
+
+impl RelayAudience {
+    /// 観客の置き換えの頼みを、割り当てに収まれば上流へ運ぶ。
+    /// 要素が自分のものか（[`crate::auth::Role::can_set`]）は、入口が先に確かめている
+    pub async fn set_bytes(&self, slot: &str, payload: &[u8]) -> Result<SlotUpdate, SyncError> {
+        let refused = |reason: &str| SyncError::Refused(reason.into());
+        let payload = quota::check_payload(slot, payload).map_err(refused)?;
+        let turn = self.relay.door().ledger.turn(&self.sub);
+        let turn = turn.ok_or(SyncError::Closed)?;
+        // 同じ人の頼みと片付けは 1 つずつ。ほかの人は待たせない
+        let _turn = turn.lock().await;
+        let before = {
+            let mut door = self.relay.door();
+            if door.closing {
+                return Err(SyncError::Closed);
+            }
+            // 止まっていれば状態は無いが、そのときは上流へ運ぶところで断られる
+            let state = || self.relay.relay.snapshot().unwrap_or_default();
+            door.ledger
+                .reserve(&self.sub, slot, &payload, state)
+                .map_err(refused)?
+        };
+        let confirmed = self.relay.relay.set_bytes(slot, payload).await;
+        // 断られたなら置かれていない。届いたか分からないときは、置いたことにして片付けに含める
+        if matches!(&confirmed, Err(error @ SyncError::Refused(_)) if !may_be_undelivered(error)) {
+            self.relay.door().ledger.restore(&self.sub, slot, before);
+        }
+        confirmed
+    }
+}
+
+impl Drop for RelayAudience {
+    fn drop(&mut self) {
+        if !self.relay.door().ledger.leave(&self.sub) {
+            return;
+        }
+        // tokio が終わる途中なら頼めない
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (relay, sub) = (self.relay.clone(), std::mem::take(&mut self.sub));
+            runtime.spawn(async move { relay.reclaim(&sub).await });
+        }
     }
 }
 
